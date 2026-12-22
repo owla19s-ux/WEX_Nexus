@@ -264,6 +264,41 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(catalog["actions"], ["progress", "research-status",
                                                   "research-window", "research-queue-status", "read-counts"])
 
+    def test_discovery_pins_first_call_to_visible_generation(self):
+        access = self.root / "access.json"
+        start = 2**64 - 2
+        rule = dict(generation=start, owner=True, viewer=True)
+        hidden = dict(rule, generation=7)
+        def publish():
+            access.write_text(json.dumps({"run-01": rule, "run-02": hidden}))
+        publish()
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            def discover():
+                return self.query(client, "/capabilities", VIEWER)["generation_by_run"]
+            def invoke(token, expected):
+                client.request("GET", "/compositions/overview/run-01", headers={
+                    "Authorization": f"Bearer {VIEWER}", "X-Nexus-Generation": token})
+                response = client.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, expected, body)
+                return body
+            first = discover()
+            self.assertEqual(first, {"run-01": str(start)})
+            rule.update(generation=start + 1)
+            publish()
+            self.assertEqual(invoke(first["run-01"], 409), b"stale_response")
+            current = discover()["run-01"]
+            self.assertEqual(current, str(start + 1))
+            self.assertEqual(json.loads(invoke(current, 200))["generation"], current)
+            rule.update(viewer=False)
+            publish()
+            self.assertEqual(discover(), {})
+            self.assertEqual(invoke(first["run-01"], 403), b"denied")
+        with service(self.root) as address:
+            catalog = self.query(self.client(address), "/capabilities", VIEWER)
+            self.assertEqual(catalog["generation_by_run"], {"run-01": "static"})
+
     def test_duplicate_access_rules_fail_closed(self):
         access = self.root / "access.json"
         denied = json.dumps(dict(generation=2, owner=True, viewer=False))

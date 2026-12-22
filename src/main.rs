@@ -213,11 +213,17 @@ async fn diagnostics(State(server): State<Server>, headers: HeaderMap, uri: Uri)
     ))
 }
 
+// Keep u64 generations opaque to clients with floating-point JSON numbers.
+fn generation_token(grant: Option<&Grant>) -> String {
+    grant.map_or_else(|| "static".to_owned(), |g| g.generation.to_string())
+}
+
 async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
     let owner = authenticate(&server, &headers, &uri)?;
     let workspace = server.runtime.acquire()?;
     let policy = grants(&server).await?;
     let _current = server.runtime.validate(&workspace)?;
+    let mut generations = std::collections::BTreeMap::new();
     let mut by_run = std::collections::BTreeMap::new();
     let mut recipes = std::collections::BTreeMap::new();
     let mut providers = std::collections::BTreeMap::new();
@@ -228,6 +234,8 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
         if actions.is_empty() {
             continue;
         }
+        let rule = policy.as_ref().and_then(|rules| rules.get(&run.id));
+        generations.insert(&run.id, generation_token(rule));
         let mut names = vec![];
         for (name, recipe) in workspace.recipes.as_deref().into_iter().flatten() {
             if recipe.allowed(&actions) {
@@ -246,6 +254,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
+            "generation_by_run": generations,
             "runs": runs, "actions": actions, "actions_by_run": by_run,
             "compositions": recipes, "providers": providers,
             "compositions_by_run": recipes_by_run, "steps_by_run": steps_by_run
@@ -292,10 +301,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
             return Err((StatusCode::FORBIDDEN, "denied"));
         }
     }
-    // Keep u64 generations opaque to clients with floating-point JSON numbers.
-    let generation = initial
-        .as_ref()
-        .map_or_else(|| "static".to_owned(), |g| g.generation.to_string());
+    let generation = generation_token(initial.as_ref());
     let mut expected = headers.get_all("x-nexus-generation").iter();
     if let Some(value) = expected.next() {
         if expected.next().is_some() || value.as_bytes() != generation.as_bytes() {
