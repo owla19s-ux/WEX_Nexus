@@ -57,3 +57,7 @@ article:only-child { grid-column:1/-1 }
 #mode { font-size:14px; color:#42554b }
 #recipe { margin-left:8px; border:1px solid #bac8c0; border-radius:6px; padding:7px; background:white; color:#143d35; font:inherit; max-width:70% }
 .description:not(:empty) { margin-top:18px; padding:12px 14px; background:#eef5f0; border-left:3px solid #147661; font-size:15px }
+#pipeline { margin-top:12px; color:#42554b; font-size:14px }
+#choose label:has(:disabled) { color:#68776f; cursor:default }
+#choose label { overflow-wrap:anywhere; max-width:100% }
+.note { overflow-wrap:anywhere }

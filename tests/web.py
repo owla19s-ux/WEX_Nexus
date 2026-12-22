@@ -138,6 +138,50 @@ class LiveWorkspace(unittest.TestCase):
     register = runtime.Runtime.register
     prepare = runtime.Runtime.prepare
 
+    def test_mixed_sources(self):
+        sp, grid = self.prepare()
+        sp("a", "research-create", "layout", data=grid)
+        sp("a", "research-local-step", "layout", "128")
+        shutil.copy("fixtures/b/layout.json", self.root / "b/layout.json")
+        registry = self.root / "runs.json"
+        runs = json.loads(registry.read_text())
+        runs[0]["provider"] = "wex-sp"
+        registry.write_text(json.dumps(runs))
+        access = self.root.parent / "policy.json"
+        rule = dict(owner=True, viewer=False, generation=1)
+        access.write_text(json.dumps({run["id"]: rule for run in runs}))
+        before, _ = runtime.snapshot(self.root)
+        with api.service(self.root, runtime.RUNTIME, access, runs=registry) as address, sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            page = browser.new_page()
+            page.goto("http://" + address)
+            page.locator("#token").fill(api.OWNER)
+            page.locator("#token").press("Enter")
+            page.locator("#recipe").select_option("overview")
+            expect(page.locator("#pipeline")).to_contain_text("读取整体计数")
+            expect(page.locator("article b")).to_have_text(["3 / 4", "2 / 4", "2 / 4"])
+            cards = page.locator("article")
+            expect(cards.first.locator(".note")).to_contain_text("WEX-SP")
+            expect(cards.nth(1).locator(".note")).to_contain_text("合成文件")
+            expect(cards.last.locator(".note")).to_contain_text("独立计数")
+            expect(cards.last.locator(".archive")).to_have_text("归档状态未知")
+            expect(cards.last.locator(".description")).to_contain_text("失败 1 项")
+            expect(cards.last.locator("details")).to_be_hidden()
+            view = self.root.parent / "mix.json"
+            with page.expect_download() as saved:
+                page.locator("#save").click()
+            saved.value.save_as(view)
+            page.locator("#recipe").select_option("brief")
+            expect(page.locator("#choose input").last).to_be_disabled()
+            expect(page.locator("h2")).to_have_text(["run-01", "run-02"])
+            access.write_text(json.dumps({"run-03": rule}))
+            page.locator("#file").set_input_files(view)
+            expect(page.locator("h2")).to_have_text(["run-03"])
+            expect(cards.first.locator(".description")).to_contain_text("失败 1 项")
+            expect(page.locator("#message")).to_contain_text("未获授权")
+            browser.close()
+        self.assertEqual(runtime.snapshot(self.root)[0], before)
+
     def test_named_view_across_sessions(self):
         sp, grid = self.prepare()
         for folder in ("a", "b"):

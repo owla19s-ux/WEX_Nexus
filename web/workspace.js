@@ -7,6 +7,9 @@ let discovery = null;
 let selection = null;
 let recipe = "";
 let steps = null;
+const providers = {"wex-sp":"WEX-SP", fixture:"合成文件", counts:"独立计数"};
+const stepLabels = {"read-counts":"读取整体计数", "research-status":"读取计划",
+  summarize:"汇总", describe:"生成说明", exceptions:"统计失败与中断"};
 
 
 function createCard(run) {
@@ -67,9 +70,9 @@ function render({find, actions}, status, provider) {
   const counts = [summary.completed, summary.failed, summary.interrupted, summary.without_terminal_state];
   if (![...counts, summary.total].every(n => Number.isSafeInteger(n) && n >= 0)
       || counts.reduce((a,b) => a+b) !== summary.total) throw Error("counts");
-  find(".note").textContent = (provider === "wex-sp" ? "WEX-SP" : "合成文件") + "　/　" + source + "　/　layout";
+  find(".note").textContent = providers[provider] + "　/　" + source + (provider === "counts" ? "" : "　/　layout");
   find("b").textContent = summary.completed + " / " + summary.total;
-  find(".archive").textContent = finished ? "已归档" : "尚未归档完";
+  find(".archive").textContent = finished == null ? "归档状态未知" : finished ? "已归档" : "尚未归档完";
   let x = 0;
   counts.forEach((count, i) => {
     const width = summary.total ? count * 100 / summary.total : 0;
@@ -134,6 +137,8 @@ async function reportFailure(card, key, controller, response) {
     ["busy", "查询已满，请稍后刷新。"],
     ["runtime_timeout", "查询超时，请稍后刷新。"],
     ["output_limit", "查询结果超过容量限制。"],
+    ["invalid_counts", "终态项数超过总数，请核对来源。"],
+    ["invalid_population", "需要完整范围及总数、成功、失败、中断四项非负整数。"],
     ["invalid_status", "上游结果不符合约定。"],
     ["runtime_failed", "WEX-SP 查询失败。"]
   ]);
@@ -210,6 +215,8 @@ function clearCards() {
   cards = [];
   $("section").replaceChildren();
   $("#save").disabled = true;
+  $("#pipeline").hidden = true;
+  $("#pipeline").textContent = "";
   $("#mode").hidden = true;
   $("#recipe").replaceChildren();
   $("#choose").replaceChildren();
@@ -255,7 +262,14 @@ async function refresh() {
       steps = current;
     }
     select.value = recipe;
-    const visible = selection === null ? runs : selection.filter(run => runs.includes(run));
+    const compatible = runs.filter(run => !recipe || catalog.compositions_by_run[run].includes(recipe));
+    const visible = selection === null ? compatible : selection.filter(run => compatible.includes(run));
+    if (recipe && steps && runs.length) {
+      const planOnly = steps[0] === "research-status";
+      $("#pipeline").textContent = (planOnly ? "输入：完整计划" : "输入：同一范围的整体计数")
+        + "　·　" + steps.map(step => stepLabels[step] || step).join(" → ");
+      $("#pipeline").hidden = false;
+    }
     const chooser = $("#choose");
     chooser.hidden = runs.length === 0;
     for (const run of runs) {
@@ -263,12 +277,14 @@ async function refresh() {
       const box = document.createElement("input");
       box.type = "checkbox";
       box.value = run;
+      box.disabled = !compatible.includes(run);
       box.checked = visible.includes(run);
       box.onchange = () => {
         selection = Array.from(chooser.querySelectorAll("input:checked"), item => item.value);
         refresh();
       };
-      label.append(box, run);
+      label.append(box, run + " · " + providers[catalog.providers[run]] +
+        (box.disabled ? "（此组合不可用）" : ""));
       chooser.append(label);
     }
     cards = visible.map(createCard);
@@ -276,7 +292,13 @@ async function refresh() {
     $("#message").textContent = !runs.length ? "当前没有获准查看的运行。" :
       selection && selection.length !== visible.length ? "部分运行不可用或未获授权，仅显示获准的运行。" :
       !cards.length ? "请选择要查看的运行。" : "手动刷新 · 各来源独立读取";
-    cards.forEach(read);
+    // Avoid flooding the four SP process slots when a registry has many runs.
+    const pending = cards.slice();
+    async function worker() {
+      while (controller === discovery && pending.length) await read(pending.shift());
+    }
+    clearTimeout(timer);
+    await Promise.all(Array.from({length: Math.min(4, pending.length)}, worker));
   } catch {
     if (controller === discovery) {
       clearCards();

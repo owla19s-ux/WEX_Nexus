@@ -1,8 +1,6 @@
 # WEX_Nexus
 
-**已有 Rust 本机只读服务与 WEX_1 网页对照原型。** 支持合成文件或真实 WEX-SP 的计划状态与进度汇总。SP 模式另支持单计划队列和局部窗口。
-
-**当前处于设计和接口研究阶段。** 仓库还没有可运行的服务。第一项验证是从独立客户端只读查询 WEX-SP，再把结果交给通用汇总工具。
+Rust 本机只读服务和 WEX_1 网页工作空间可并排观察 WEX-SP、合成计划和独立计数来源。SP 另支持单计划队列和局部窗口。
 
 - [接续工作与验收清单](docs/research/HANDOFF.md)
 - [设计意图与第一轮验证 v0.3](docs/WEX_Nexus-design-intent.md)
@@ -26,7 +24,7 @@ cargo run --locked
 
 在服务所在电脑打开启动时打印的 http://127.0.0.1 随机端口地址。网页资源编入二进制，无需单独启动前端。修改 web/ 后重新构建。可在启动前用本机密码管理器生成两个不同的 32 位以上字母数字令牌，分别设置上述环境变量。若使用示例随机生成方式，可在同一私密终端、启动服务前用 `printenv NEXUS_VIEWER` 查看令牌，请勿分享终端输出。
 
-在页面输入会话令牌。VIEWER 只看第一项，OWNER 可并排查看两项。每张卡片标明来源和读取时间，可单独刷新。各项独立采样，没有跨来源一致性保证。撤权在下次查询时生效，已显示的页面不会收到推送。断开或重新载入页面后需要再次输入令牌。网页不写浏览器存储。请勿在共享电脑保存密码。
+在页面输入会话令牌。默认配置下 VIEWER 只看第一项，OWNER 可并排查看两项。每张卡片标明来源和读取时间，可单独刷新。各项独立采样，没有跨来源一致性保证。撤权在下次查询时生效，已显示的页面不会收到推送。断开或重新载入页面后需要再次输入令牌。网页不写浏览器存储。请勿在共享电脑保存密码。
 
 WEX-SP 模式下展开“查看局部批次”，输入从 0 开始的算例序号并点击“查询批次”。结果只描述所在批次。改变序号会清除上次的局部结果，刷新计划时会收起批次。合成文件模式没有该入口。
 
@@ -36,13 +34,33 @@ WEX-SP 模式下展开“查看局部批次”，输入从 0 开始的算例序�
 
 “载入对照”只在浏览器本地解析文件（上限 4 KiB）。网页重新获取授权列表，只读取当前可见的引用。不同服务可将相同编号登记到不同来源，载入后请核对卡片上的来源。要查看全部已授权运行，点击“显示全部”。“刷新全部”保留当前选择并重新核权，单卡刷新只查询该项。
 
+### 跨来源对照
+
+保留上面的会话变量，在仓库根目录运行以下命令。使用 OWNER 连接，选择“跨来源进度说明”，即可用同一组合观察两份合成计划和一份独立计数。第三项没有归档数据，页面会显示“归档状态未知”。
+
+```sh
+NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
+```
+
+[NEXUS_RUNS 示例](fixtures/runs.json) 是启动时读取的本机 JSON 数组。省略变量时沿用原来的 a、b 两项。每项需要唯一运行引用 id（run- 加数字，最长 48 字符）、来源名 source、目录 directory、类型 provider 和 owner_only。相对目录从 NEXUS_FIXTURES（默认 fixtures）解析，也可使用绝对目录。NEXUS_ACCESS 的 directory 可按代次覆盖登记目录。run-02 保持仅 OWNER 可用。登记表、目录与授权文件只交由可信本机管理员维护。
+
+| provider | 读取内容 |
+|---|---|
+| fixture | layout.json 合成计划 |
+| counts | [counts.json](fixtures/c/counts.json) 整体计数 |
+| wex-sp | 同一台机器上的 wex-runtime 查询 layout |
+
+接入真实 SP 时复制登记表示例到私有目录，将第一项改为 wex-sp，directory 指向已核对的 SP 目录，按下文设置 NEXUS_SP_BIN、NEXUS_FIXTURES 和来源标记。其余项仍可用文件。两类输入文件限 64 KiB。
+
+`GET /read-counts/run-03` 返回状态中的 source、scope、read_at_ms、finished 和 counts。独立文件要求 scope 为 whole，counts 严格包含 total、completed、failed、interrupted 四个非负整数。completed 只统计成功项。终态之和不可超过总数。finished 可省略，读取时为 null。局部范围、缺字段或计数冲突返回 502，来源错配返回 409。
+
 ### 只读组合
 
 登录后在“查看方式”选择“进度说明”或“失败与中断”。每张卡片只读取一次计划，在同一次读取上汇总和生成文字。没有失败或中断记录时仍可能有尚无终态的项。是否已归档沿用上游标记。
 
-服务默认内置 [compositions.json](compositions.json)。可将 NEXUS_COMPOSITIONS 设为本机 JSON 文件路径，重启后以该文件替换默认列表。空数组关闭命名组合，原有 /progress 仍可用。每项包含唯一 id（1 到 48 个小写英文字母、数字或连字符）、显示名称 label 和顺序固定的 steps。前两步为 research-status、summarize，可再接 describe 或 exceptions。未知步骤、额外字段和重复编号会使启动失败。组合不能包含命令、路径或令牌。
+服务默认内置 [compositions.json](compositions.json)。可将 NEXUS_COMPOSITIONS 设为本机 JSON 文件路径，重启后以该文件替换默认列表。空数组关闭命名组合，原有 /progress 仍可用。每项包含唯一 id（1 到 48 个小写英文字母、数字或连字符）、显示名称 label 和顺序固定的 steps。第一步 read-counts 适用于三类来源，旧版 research-status 仅适用于计划。两者均输出整体计数。summarize 将计数转为摘要，describe 或 exceptions 可把摘要转为说明。启动时按步骤输入输出类型检查，拒绝类型错接、循环和递归引用。未知步骤、额外字段和重复编号会使启动失败。组合不能包含命令、路径或令牌。
 
-有 progress 和 research-status 权限的客户端可从 `GET /capabilities` 的 compositions 查看定义，使用 `GET /compositions/brief/run-01` 等路径调用。使用相同的会话、来源、代次与撤权检查。组合返回值沿用进度结构，生成的文字在 status.description。
+有 progress 和对应读取权限的客户端可从 `GET /capabilities` 的 compositions 查看定义，使用 `GET /compositions/brief/run-01` 等路径调用。跨来源示例为 `GET /compositions/overview/run-03`。使用相同的会话、来源、代次与撤权检查。组合返回值沿用进度结构，生成的文字在 status.description。
 
 命名组合的对照文件使用 wex-progress-v2，另存组合编号与步骤。载入时只匹配本机已登记定义，文件内容不会直接执行。缺少组合或步骤有变时，需重新选择查看方式。原有 v1 文件继续使用计数视图。
 
@@ -52,7 +70,7 @@ WEX-SP 模式下展开“查看局部批次”，输入从 0 开始的算例序�
 `curl -H "Authorization: Bearer $NEXUS_VIEWER" "$BASE/research-status/run-01"`。
 请勿提交令牌。两种会话都能读 run-01，仅 OWNER 可读 run-02。两者都没有写入口。更换令牌需重启。
 
-同一会话可用 `GET /capabilities` 获取 runs 和 actions。runs 只列出本次授权的运行，actions 是获准动作的并集，actions_by_run 按运行列出获准动作。判断单项权限时使用 actions_by_run。发现过程不启动 SP，也不保证目录、程序或队列此刻在线。每次实际调用仍单独鉴权。
+同一会话可用 `GET /capabilities` 获取 runs 和 actions。runs 只列出本次授权的运行，actions 是获准动作的并集，actions_by_run 按运行列出获准动作。判断单项权限时使用 actions_by_run。providers 和 compositions_by_run 按可见运行列出来源类型和兼容组合。compositions 中的 signatures 按步骤声明输入、输出和所需权限。发现过程不启动 SP，也不保证目录、程序或队列此刻在线。每次实际调用仍单独鉴权。
 
 服务端从可信目录 NEXUS_FIXTURES（默认 fixtures）读取 a/layout.json 与 b/layout.json。
 只接受登记的运行引用。未认证返回 401，无权返回 403，未知引用返回 404，身份不符返回 409，格式错误返回 502，读取失败返回 503。
@@ -96,7 +114,8 @@ owner 和 viewer 可分别填写布尔值或动作数组。true 沿用该角色�
 | 动作 | 授权范围 |
 | --- | --- |
 | research-status | 计划原始状态 |
-| progress | 需要同时允许 research-status，网页只展示可读汇总的运行 |
+| read-counts | 读取整体计数，显式动作数组需单独列出 |
+| progress | 还需 read-counts，计划来源也可沿用 research-status。命名组合另需其第一步的权限 |
 | research-queue-status | 仅 SP，队列包含计划状态，需同时允许 research-status |
 | research-window | 仅 SP，可单独授权。返回批次明细和计划总量 |
 
@@ -161,7 +180,7 @@ WEX_RUNTIME="$SP/wex-server/target/debug/wex-runtime" \
 WEX_GRID="$SP/docs/research/grid.json" python3 tests/web.py -v
 ```
 
-无 SP 环境变量时仅运行文件替身用例。真实 CLI 用例在临时目录核对两次开页、刷新和关闭前后的业务文件。
+未设置 SP 测试变量时会跳过真实 CLI 验收。混合来源测试在临时目录内运行真实 SP、合成计划和独立计数，对照保存再载入后的权限和查询前后文件内容。真实 CLI 用例在临时目录核对两次开页、刷新和关闭前后的业务文件。
 
 ### 队列观察
 
