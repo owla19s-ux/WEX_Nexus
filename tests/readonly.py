@@ -1,0 +1,108 @@
+"""Run after cargo build, from the repository root."""
+from contextlib import contextmanager
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+OWNER, VIEWER = secrets.token_hex(24), secrets.token_hex(24)
+A, B = "/research-status/run-01", "/research-status/run-02"
+
+
+@contextmanager
+def service(root):
+    binary = Path("target/debug/wex-nexus" + (".exe" if os.name == "nt" else ""))
+    with subprocess.Popen(
+        [binary], stdout=subprocess.PIPE, text=True,
+        env=dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER,
+                 NEXUS_FIXTURES=str(root)),
+    ) as process:
+        try:
+            address = process.stdout.readline().strip()
+            if not address.startswith("http://127.0.0.1:"):
+                raise RuntimeError("expected loopback listener")
+            yield address.removeprefix("http://")
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+class ReadOnly(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = shutil.copytree(Path("fixtures"), Path(temp.name) / "data")
+
+    def client(self, address):
+        client = HTTPConnection(address, timeout=3)
+        self.addCleanup(client.close)
+        return client
+
+    def query(self, client, path, token, expected=200, method="GET"):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        client.request(method, path, headers=headers)
+        response = client.getresponse()
+        body = response.read()
+        self.assertEqual(response.status, expected, body)
+        if expected == 200:
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            return json.loads(body)
+        self.assertNotIn(str(self.root).encode(), body)
+        return body
+
+    def test_clients_and_restart(self):
+        def snapshot():
+            return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+
+        original = snapshot()
+        with service(self.root) as address:
+            first, second = self.client(address), self.client(address)
+            a = self.query(first, A, OWNER)
+            b = self.query(first, B, OWNER)
+            self.assertEqual((a["run"], b["run"]), ("run-01", "run-02"))
+            for result, count in [(a, 3), (b, 2)]:
+                self.assertEqual(result["status"]["id"], "layout")
+                self.assertEqual(result["status"]["completed"], count)
+            self.assertEqual(self.query(second, A, VIEWER), a)
+            first.close()
+            self.assertEqual(self.query(second, A, VIEWER), a)
+        with service(self.root) as address:
+            fresh = self.client(address)
+            self.assertEqual(self.query(fresh, A, VIEWER), a)
+            self.assertEqual(self.query(fresh, B, OWNER), b)
+        self.assertEqual(snapshot(), original)
+
+    def test_access_and_fixed_actions(self):
+        with service(self.root) as address:
+            client = self.client(address)
+            for token in [None, "wrong"]:
+                self.query(client, A, token, 401)
+            self.query(client, B, VIEWER, 403)
+            self.query(client, A + "?path=/tmp", OWNER, 400)
+            self.query(client, "/research-status/..%2Fb", OWNER, 404)
+            self.query(client, "/research-local-step/run-01", OWNER, 404)
+            self.query(client, A, OWNER, 405, "POST")
+
+    def test_missing_replaced_and_restored(self):
+        folder = self.root / "a"
+        saved = folder.rename(self.root / "saved")
+        with service(self.root) as address:
+            client = self.client(address)
+            self.query(client, A, OWNER, 503)
+            self.assertFalse(folder.exists())
+            self.query(client, B, OWNER)
+            shutil.copytree(self.root / "b", folder)
+            self.assertEqual(self.query(client, A, OWNER, 409), b"verify_identity")
+            (folder / "layout.json").write_text("{}")
+            self.query(client, A, OWNER, 502)
+            shutil.copy(saved / "layout.json", folder)
+            self.query(client, A, OWNER)
+
+
+if __name__ == "__main__":
+    unittest.main()
