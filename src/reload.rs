@@ -1,4 +1,4 @@
-//! A single local writer owns the history of published recipe IDs.
+//! Independent local configuration watchers, each with a single writer.
 use crate::{
     composition::{compile, Catalog, Step},
     workspace::Runtime,
@@ -30,14 +30,14 @@ pub struct Watcher {
 fn read(path: &Path) -> io::Result<Vec<u8>> {
     const LIMIT: u64 = 1024 * 1024;
     if !path.metadata()?.is_file() {
-        return Err(io::Error::other("expected regular composition file"));
+        return Err(io::Error::other("expected regular configuration file"));
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > LIMIT {
-        return Err(io::Error::other("watched composition file exceeds 1 MiB"));
+        return Err(io::Error::other("watched configuration file exceeds 1 MiB"));
     }
     Ok(bytes)
 }
@@ -100,38 +100,79 @@ impl Watcher {
         Ok(changed)
     }
 
-    pub async fn run(mut self, runtime: Arc<Runtime>, health: tokio::sync::watch::Sender<Health>) {
-        let mut failed = false;
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            // Parsing also belongs off the single HTTP executor thread.
-            let target = runtime.clone();
-            let Ok((watcher, result)) = tokio::task::spawn_blocking(move || {
-                let result = read(&self.path).and_then(|bytes| self.apply(&target, bytes));
-                (self, result)
-            })
-            .await
-            else {
-                eprintln!("composition watcher stopped unexpectedly");
-                return;
-            };
-            self = watcher;
-            match result {
-                Ok(true) => eprintln!("composition catalog updated"),
-                Ok(false) if failed => eprintln!("composition catalog restored"),
-                Err(_) if !failed => {
-                    eprintln!("composition reload rejected, retaining active catalog")
-                }
-                _ => {}
+    pub async fn run(mut self, runtime: Arc<Runtime>, health: Sender) {
+        poll("composition", health, move || {
+            let bytes = read(&self.path)?;
+            self.apply(&runtime, bytes)
+        })
+        .await
+    }
+}
+
+type Sender = tokio::sync::watch::Sender<Health>;
+pub type Monitor = tokio::sync::watch::Receiver<Health>;
+
+pub fn status(monitor: &Option<Monitor>) -> Health {
+    match monitor {
+        None => Health::Disabled,
+        Some(rx) if rx.has_changed().is_err() => Health::Stopped,
+        Some(rx) => *rx.borrow(),
+    }
+}
+
+pub fn providers(
+    path: PathBuf,
+    runtime: Arc<Runtime>,
+) -> io::Result<(Monitor, tokio::task::JoinHandle<()>)> {
+    let mut previous = read(&path)?;
+    runtime.configure_providers(&previous)?;
+    let (tx, rx) = tokio::sync::watch::channel(Health::Healthy);
+    let task = tokio::spawn(poll("provider", tx, move || {
+        let bytes = read(&path)?;
+        if previous == bytes {
+            return Ok(false);
+        }
+        let changed = runtime.configure_providers(&bytes)?;
+        previous = bytes;
+        Ok(changed)
+    }));
+    Ok((rx, task))
+}
+
+async fn poll<F: FnMut() -> io::Result<bool> + Send + 'static>(
+    label: &'static str,
+    health: Sender,
+    mut check: F,
+) {
+    let mut failed = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Parsing also belongs off the single HTTP executor thread.
+        let Ok((next, result)) = tokio::task::spawn_blocking(move || {
+            let result = check();
+            (check, result)
+        })
+        .await
+        else {
+            eprintln!("{label} watcher stopped unexpectedly");
+            return;
+        };
+        check = next;
+        match result {
+            Ok(true) => eprintln!("{label} configuration updated"),
+            Ok(false) if failed => eprintln!("{label} configuration restored"),
+            Err(_) if !failed => {
+                eprintln!("{label} reload rejected, retaining active configuration")
             }
-            if failed != result.is_err() {
-                failed = result.is_err();
-                health.send_replace(if failed {
-                    Health::Rejected
-                } else {
-                    Health::Healthy
-                });
-            }
+            _ => {}
+        }
+        if failed != result.is_err() {
+            failed = result.is_err();
+            health.send_replace(if failed {
+                Health::Rejected
+            } else {
+                Health::Healthy
+            });
         }
     }
 }

@@ -20,7 +20,8 @@ use tokio::net::TcpListener;
 
 #[derive(Clone)]
 struct Server {
-    reload: Option<tokio::sync::watch::Receiver<reload::Health>>,
+    reload: Option<reload::Monitor>,
+    provider_reload: Option<reload::Monitor>,
     runtime: std::sync::Arc<workspace::Runtime>,
     registry: std::sync::Arc<identity::Registry>,
     access: Option<PathBuf>,
@@ -197,16 +198,12 @@ async fn diagnostics(State(server): State<Server>, headers: HeaderMap, uri: Uri)
     if !authenticate(&server, &headers, &uri)? {
         return Err((StatusCode::FORBIDDEN, "denied"));
     }
-    let reload = match &server.reload {
-        None => reload::Health::Disabled,
-        Some(rx) if rx.has_changed().is_err() => reload::Health::Stopped,
-        Some(rx) => *rx.borrow(),
-    };
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
             "services": server.runtime.diagnostics()?,
-            "composition_reload": reload
+            "composition_reload": reload::status(&server.reload),
+            "provider_reload": reload::status(&server.provider_reload)
         })),
     ))
 }
@@ -426,16 +423,21 @@ async fn main() -> std::io::Result<()> {
         env::var_os("NEXUS_RUNS").map(PathBuf::from),
     )?;
     let (health, receive) = tokio::sync::watch::channel(reload::Health::Healthy);
+    let runtime = std::sync::Arc::new(workspace::Runtime::new(runs, recipes)?);
+    let (provider_reload, provider_task) = env::var_os("NEXUS_ENABLED_PROVIDERS")
+        .map(|path| reload::providers(path.into(), runtime.clone()))
+        .transpose()?
+        .unzip();
     let server = Server {
+        provider_reload,
         reload: watcher.as_ref().map(|_| receive),
-        runtime: workspace::Runtime::new(runs, recipes)?.into(),
+        runtime: runtime.clone(),
         registry: Default::default(),
         access: env::var_os("NEXUS_ACCESS").map(PathBuf::from),
         owner: session("NEXUS_OWNER"),
         viewer: session("NEXUS_VIEWER"),
     };
     assert!(server.owner != server.viewer, "sessions must differ");
-    let runtime = server.runtime.clone();
     let app = Router::new()
         .route("/runtime/services", get(diagnostics))
         .route("/capabilities", get(capabilities))
@@ -451,7 +453,7 @@ async fn main() -> std::io::Result<()> {
     let task = watcher.map(|watcher| tokio::spawn(watcher.run(runtime, health)));
     println!("http://{}", listener.local_addr()?);
     let result = axum::serve(listener, app).await;
-    if let Some(task) = task {
+    for task in task.into_iter().chain(provider_task) {
         task.abort();
     }
     result

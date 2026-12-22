@@ -106,6 +106,45 @@ impl Runtime {
         Ok(Self(RwLock::new(scope)))
     }
 
+    pub fn configure_providers(&self, bytes: &[u8]) -> std::io::Result<bool> {
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            io,
+        };
+        let invalid = || io::Error::other("invalid provider list");
+        let names: Vec<&str> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let enabled: BTreeSet<_> = names.iter().copied().collect();
+        let mut scope = self
+            .0
+            .write()
+            .map_err(|_| io::Error::other("workspace unavailable"))?;
+        let runs = scope.acquire("runs").ok_or_else(invalid)?;
+        let providers: BTreeMap<_, _> = runs
+            .get::<Arc<Vec<Run>>>()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|run| (run.provider.name, run.provider.clone()))
+            .collect();
+        if names.len() != enabled.len() || enabled.iter().any(|name| !providers.contains_key(name))
+        {
+            return Err(invalid());
+        }
+        // Provider roots have no dependencies. Validate the complete list before
+        // changing membership, and preserve leases for unchanged roots.
+        let mut changed = false;
+        for (name, provider) in providers {
+            let key = provider_key(name);
+            match (enabled.contains(name), scope.state(&key).is_some()) {
+                (true, false) => scope.register(&key, &[], move |_| Ok(provider.clone())),
+                (false, true) => scope.remove(&key),
+                _ => continue,
+            }
+            .map_err(|_| invalid())?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     pub fn diagnostics(&self) -> Result<serde_json::Value, Error> {
         let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
         let mut services = serde_json::Map::new();
@@ -313,6 +352,7 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
     let runs = crate::source::load("fixtures".into(), None, None).unwrap();
     let server = Server {
         reload: None,
+        provider_reload: None,
         runtime: Arc::new(Runtime::new(runs, catalog()).unwrap()),
         registry: Default::default(),
         access: None,
@@ -430,6 +470,7 @@ async fn provider_restart_isolated_by_service_instance() {
     let runtime = Arc::new(Runtime::new(runs, Catalog::new()).unwrap());
     let server = Server {
         reload: None,
+        provider_reload: None,
         runtime: runtime.clone(),
         registry: Default::default(),
         access: None,

@@ -21,13 +21,16 @@ def directory_id(path):
 
 
 @contextmanager
-def service(root, runtime=None, access=None, compositions=None, runs=None, reload=False):
+def service(root, runtime=None, access=None, compositions=None, runs=None, reload=False, providers=None):
     env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(root))
     env.pop("NEXUS_SP_BIN", None)
     env.pop("NEXUS_ACCESS", None)
     env.pop("NEXUS_COMPOSITIONS", None)
     env.pop("NEXUS_RUNS", None)
     env.pop("NEXUS_RELOAD_COMPOSITIONS", None)
+    env.pop("NEXUS_ENABLED_PROVIDERS", None)
+    if providers:
+        env["NEXUS_ENABLED_PROVIDERS"] = str(providers)
     if reload:
         env["NEXUS_RELOAD_COMPOSITIONS"] = "1"
     if runs:
@@ -86,9 +89,40 @@ class ReadOnly(unittest.TestCase):
             ready = dict(state="ready", needs=[], missing=[])
             self.assertEqual(self.query(client, path, OWNER), {
                 "composition_reload": "disabled",
+                "provider_reload": "disabled",
                 "services": {"runs": ready, "recipes": ready, "provider/fixture": ready,
                              "workspace": dict(ready, needs=["runs", "recipes"])},
             })
+
+    def test_local_provider_selection(self):
+        config = self.root / "providers.json"
+        config.write_text('["counts"]')
+        with service(self.root, runs=self.root / "runs.json", providers=config) as address:
+            client = self.client(address)
+
+            def expect(health, runs):
+                deadline = time.monotonic() + 4
+                while True:
+                    report = self.query(client, "/runtime/services", OWNER)
+                    actual = self.query(client, "/capabilities", OWNER)["runs"]
+                    if report["provider_reload"] == health and actual == runs:
+                        return
+                    self.assertLess(time.monotonic(), deadline, (report, actual))
+                    time.sleep(0.05)
+
+            expect("healthy", ["run-03"])
+            self.query(client, A, OWNER, 503)
+            self.query(client, B, VIEWER, 403)
+            config.write_text('["fixture","unknown"]')
+            expect("rejected", ["run-03"])
+            self.query(client, "/progress/run-03", OWNER)
+            config.write_text('["fixture","counts"]')
+            expect("healthy", ["run-01", "run-02", "run-03"])
+            self.query(client, A, VIEWER)
+            config.write_text('["counts","counts"]')
+            expect("rejected", ["run-01", "run-02", "run-03"])
+            config.write_text("[]")
+            expect("healthy", [])
 
     def test_reload_health_and_recovery(self):
         config = self.root / "recipes.json"

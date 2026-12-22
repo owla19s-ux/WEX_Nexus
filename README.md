@@ -54,6 +54,10 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 
 运行时为每种已使用的提供方登记一个独立的 `provider/<名称>` 服务，OWNER 可在 `/runtime/services` 查看。服务撤回后，能力发现跳过对应运行，其他来源继续可用。已授权的直接查询返回 `503 provider_unavailable`。执行前和提交结果前均核对服务实例，同名重建也会使旧租约失效。这里的状态仅表示进程内适配器可用，不检测外部程序或文件。当前没有 HTTP 装卸入口。
 
+**按本地文件启停提供方**　可将 `NEXUS_ENABLED_PROVIDERS` 设置为可信本地 JSON 文件路径。例如使用上面的混合登记表时，写入 `["counts"]` 仅启用计数来源，写入 `["fixture","counts"]` 恢复两类来源，`[]` 停用全部。未设置变量时默认启用所有登记来源。文件只能列出启动时运行登记表使用的提供方，不能重复。启停不会修改授权、执行程序路径或运行登记。
+
+启动时文件无效会阻止监听。运行中约每 500 毫秒检查一次普通文件（最大 1 MiB），请在同目录写好后原子替换。读取或校验失败会保留上一版，OWNER 可在 `/runtime/services` 查看 `provider_reload`，取值与 `composition_reload` 相同。两次检查之间的短暂变更可能不会被观察到。若要重启同名服务，请先确认停用生效再重新启用。在途调用不会被强制终止，过期结果返回 409。
+
 接入真实 SP 时复制登记表示例到私有目录，将第一项改为 wex-sp，directory 指向已核对的 SP 目录，按下文设置 NEXUS_SP_BIN、NEXUS_FIXTURES 和来源标记。其余项仍可用文件。两类输入文件限 64 KiB。
 
 `GET /read-counts/run-03` 返回状态中的 source、scope、read_at_ms、finished 和 counts。独立文件要求 scope 为 whole，counts 严格包含 total、completed、failed、interrupted 四个非负整数。completed 只统计成功项。终态之和不可超过总数。finished 可省略，读取时为 null。局部范围、缺字段或计数冲突返回 502，来源错配返回 409。
