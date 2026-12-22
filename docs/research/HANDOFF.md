@@ -4,10 +4,11 @@
 
 ## 已完成和未完成
 
-- 基于 main 3411dbb，核对时无开放 PR、Issue 或其他远端分支。本地提交 da23bb0 完成第 1 项，见[运行说明](../../README.md)和[进程测试](../../tests/readonly.py)。仅使用合成 JSON 替身。无真实 SP、网页或 CI。
-- Linux 已通过 `cargo fmt --check`、`cargo build --locked --offline`、`cargo clippy --offline --locked --all-targets -- -D warnings`（依赖已预取）。`python3 tests/readonly.py -v` 首次因沙箱禁止监听失败，允许回环监听后 3 组通过。覆盖同名计划、双客户端断开与重启、文件内容不变、拒绝越权和非固定输入、缺目录、身份错配、格式错误和恢复。
-- 静态登记仅比对合成 source 和计划 ID，不能确认完整副本的身份。下一步做第 2 项，先核对真实 CLI 版本和契约，保持替身验收可独立运行。Windows 锁行为尚未实测。
-- 已静态核对 WEX-SP 的 prototype/rust-parity 分支 fb6ebab、WEXPCeasy main 489e78f 的相关实验。后续如有新版本，先比对调用契约。研究记录含固定源码链接。
+- 远端 main 核对到 3411dbb。工作分支 nexus/readonly-prototype。da23bb0、f429fde 建立初版合成只读原型及交接。原始沙箱禁止监听，允许回环后通过。
+- c0688a8 接入 WEX-SP prototype/rust-parity fb6ebab 真实 CLI，支持固定 layout、单成员 demo 队列、局部窗口。711e5dd 增加 /progress 固定组合与可选动态撤权。读取前后比较人工维护的授权代次，未配置时不能识别换代。仅用可信小目录，标记不能证明完整副本的身份。
+- 13c0541 在[隔离测试](../../tests/runtime.py)中验证 SQLite 先登记后派发。首次 3/4，同键重放仍 3/4，新指令到 4/4。另一个目录模拟派发后未记录回执，重试和继续均不再派发。未解决外部写入归属，不向服务增加写入口。
+- [复现命令](../../README.md#复现-linux-验收)在 Linux 通过。构建、格式、Clippy、2 个 Rust 测试、4 个合成 HTTP 测试、4 个运行时测试（2 个真实 SP、2 个 POSIX 替身）。SP 构建产物位于 wex-server/target/debug，首次按默认 target/debug 查找失败，已改正。只读前后业务文件内容一致，.graph-transaction.lock 前后均未出现。Windows 尚未实测。
+- 下一步优先在 Windows 单列事务锁变化并复跑真实 CLI；独立可推进本机网页只读对照视图。扩大队列范围前逐项核权。尚无网页、CI、通用组合编辑器或生产写接口。旧版实验不计入 Nexus 验收。
 
 ## 已明确的产品方向
 

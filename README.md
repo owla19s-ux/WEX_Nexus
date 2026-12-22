@@ -1,6 +1,6 @@
 # WEX_Nexus
 
-**已有 Rust 本机只读原型。** 当前从两个合成目录读取同名计划。真实 WEX-SP 和通用汇总尚未接入。
+**已有 Rust 本机只读原型。** 支持合成文件或真实 WEX-SP 的计划状态与进度汇总。SP 模式另支持单计划队列和局部窗口。
 
 **当前处于设计和接口研究阶段。** 仓库还没有可运行的服务。第一项验证是从独立客户端只读查询 WEX-SP，再把结果交给通用汇总工具。
 
@@ -29,3 +29,44 @@ cargo run --locked
 服务端从可信目录 NEXUS_FIXTURES（默认 fixtures）读取 a/layout.json 与 b/layout.json。
 只接受登记的运行引用。未认证返回 401，无权返回 403，未知引用返回 404，身份不符返回 409，格式错误返回 502，读取失败返回 503。
 样例中的 source 与 id 只用于发现错放，无法识别完整复制或伪造的数据。仅用于小型、可信的合成样例。
+
+## 使用真实 WEX-SP
+
+保持上述两个会话变量。设置 NEXUS_SP_BIN 为受信任的 wex-runtime 绝对路径，NEXUS_FIXTURES 为显式登记的本机根目录。a、b 各自是独立 SP 数据目录，包含名为 layout 的计划。登记时人工核对来源，在对应目录的 .nexus-source 文本中分别填写 alpha 和 beta。服务不创建标记，不会回退到合成数据。请勿自动为陌生目录补标记。
+
+| GET 路径 | 范围 |
+| --- | --- |
+| /research-status/run-01 | 整个 layout 计划 |
+| /progress/run-01 | 同一计划的计数、尚无终态项数、来源、读取时间（Unix 毫秒）和上游归档标记 |
+| /research-queue-status/run-01 | 仅支持 demo 队列，成员必须恰为 layout。顶层没有 submitted |
+| /research-window/run-01/3 | 第四项所在批次，未提交时 batch 为 null |
+
+换成 run-02 查询 b。所有动作沿用同一授权。CLI 同时最多 4 个进程，单次限时 5 秒，标准输出上限 64 KiB。超时返回 504，容量占满或程序不可用返回 503，非零退出、超量或输出不符合约定返回 502。不要把局部窗口计入全局摘要。
+
+可选的 NEXUS_ACCESS 指向本机授权 JSON 文件，只能收紧默认权限。示例如下。
+
+```json
+{
+  "run-01": {"generation": 1, "owner": true, "viewer": true},
+  "run-02": {"generation": 1, "owner": true, "viewer": false}
+}
+```
+
+删除条目即撤权。配置文件缺失或损坏时拒绝读取。替换来源或调整授权时递增对应 generation，并原子替换文件。服务在查询前后核对配置，拒绝跨代响应。未配置时仅有固定会话权限。文件标记与人工代次不能自动发现完整复制或未登记的替换。
+
+## 复现 Linux 验收
+
+SP 仓库单独检出 prototype/rust-parity 的 fb6ebab。将 SP 设置为该检出的绝对路径。从 Nexus 根目录执行以下命令。测试只在临时目录创建和推进固定的四项合成样例。
+
+```sh
+(cd "$SP" && cargo build --locked -p wex-runtime)
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --locked
+python3 tests/readonly.py -v
+WEX_RUNTIME="$SP/wex-server/target/debug/wex-runtime" \
+WEX_GRID="$SP/docs/research/grid.json" python3 tests/runtime.py -v
+```
+
+缺少任一测试变量时真实 CLI 用例会跳过。进程故障与迟到响应替身依赖 POSIX。SQLite 重试记录只存在于隔离测试中，HTTP 服务没有写入口。
