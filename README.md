@@ -42,7 +42,7 @@ WEX-SP 模式下展开“查看局部批次”，输入从 0 开始的算例序�
 `curl -H "Authorization: Bearer $NEXUS_VIEWER" "$BASE/research-status/run-01"`。
 请勿提交令牌。两种会话都能读 run-01，仅 OWNER 可读 run-02。两者都没有写入口。更换令牌需重启。
 
-同一会话可用 `GET /capabilities` 获取 runs 和 actions。runs 只列出本次授权的运行，actions 是当前适配器支持的只读查询名称。发现过程不启动 SP，也不保证目录、程序或队列此刻在线。每次实际调用仍单独鉴权。
+同一会话可用 `GET /capabilities` 获取 runs 和 actions。runs 只列出本次授权的运行，actions 是获准动作的并集，actions_by_run 按运行列出获准动作。判断单项权限时使用 actions_by_run。发现过程不启动 SP，也不保证目录、程序或队列此刻在线。每次实际调用仍单独鉴权。
 
 服务端从可信目录 NEXUS_FIXTURES（默认 fixtures）读取 a/layout.json 与 b/layout.json。
 只接受登记的运行引用。未认证返回 401，无权返回 403，未知引用返回 404，身份不符返回 409，格式错误返回 502，读取失败返回 503。
@@ -71,6 +71,26 @@ WEX-SP 模式下展开“查看局部批次”，输入从 0 开始的算例序�
 ```
 
 删除条目即撤权。配置文件缺失或损坏时拒绝读取。替换来源或调整授权时递增对应 generation，并原子替换文件。服务在查询前后核对配置，拒绝跨代响应。未配置时仅有固定会话权限。
+
+### 按动作授权
+
+owner 和 viewer 可分别填写布尔值或动作数组。true 沿用该角色在本运行上的全部默认读取权限，false 或空数组拒绝全部操作。数组仅开放列出的动作，不能突破默认运行范围。以下配置允许查看者读计划与汇总，队列和窗口仅对 OWNER 开放。
+
+```json
+{
+  "run-01": {"generation": 2, "owner": true, "viewer": ["research-status", "progress"]},
+  "run-02": {"generation": 2, "owner": true, "viewer": false}
+}
+```
+
+| 动作 | 授权范围 |
+| --- | --- |
+| research-status | 计划原始状态 |
+| progress | 需要同时允许 research-status，网页只展示可读汇总的运行 |
+| research-queue-status | 仅 SP，队列包含计划状态，需同时允许 research-status |
+| research-window | 仅 SP，可单独授权。返回批次明细和计划总量 |
+
+成功查询响应的 actions 列出该运行当前获准的动作。刷新卡片后按新权限调整入口。重复的运行键、未知动作或错误类型会导致整份配置不可用，修复后可重新刷新。没有动作权限返回 403，当前适配器没有实现的动作返回 404。
 
 ### 关联计划与详情
 
@@ -151,7 +171,7 @@ cargo test --locked
 python tests/readonly.py -v
 $env:WEX_RUNTIME = (Resolve-Path "$SP/wex-server/target/debug/wex-runtime.exe").Path
 $env:WEX_GRID = (Resolve-Path "$SP/docs/research/grid.json").Path
-python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_rebind_moved_plan Runtime.test_real_runtime Runtime.test_retry_in_isolation
+python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_rebind_moved_plan Runtime.test_live_action_scope Runtime.test_real_runtime Runtime.test_retry_in_isolation
 ```
 
 锁测试只在进程退出后的测试临时目录重置 .graph-transaction.lock，检查首次读取重新创建、已有内容保留、只读拒绝和恢复。业务文件单独比对。不要对实际任务目录做上述锁操作。Linux 的 Windows 目标 cargo check 不执行这些原生断言。

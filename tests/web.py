@@ -173,6 +173,52 @@ class LiveWorkspace(unittest.TestCase):
             browser.close()
             self.assertEqual(runtime.snapshot(self.root)[0], before)
 
+    def test_role_specific_controls_after_import(self):
+        sp, grid = self.prepare()
+        for folder in ("a", "b"):
+            sp(folder, "research-create", "layout", data=grid)
+        access = self.root / "access.json"
+        progress = ["research-status", "progress"]
+        one = dict(owner=progress + ["research-window"], viewer=progress, generation=1)
+        two = dict(owner=progress + ["research-queue-status"], viewer=False, generation=1)
+        access.write_text(json.dumps({"run-01": one, "run-02": two}))
+        with api.service(self.root, runtime.RUNTIME, access) as address, sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            page = browser.new_page()
+            page.goto("http://" + address)
+            page.locator("#token").fill(api.OWNER)
+            page.locator("#token").press("Enter")
+            first = page.locator("article").first
+            second = page.locator("article").last
+            expect(page.locator("article b")).to_have_text(["0 / 4", "0 / 4"])
+            expect(first.locator("details")).to_be_visible()
+            expect(first.locator(".queue")).to_be_hidden()
+            expect(second.locator("details")).to_be_hidden()
+            expect(second.locator(".queue")).to_be_visible()
+            with page.expect_download() as download:
+                page.locator("#save").click()
+            view = self.root / "view.json"
+            download.value.save_as(view)
+            page.locator("#leave").click()
+            page.locator("#token").fill(api.VIEWER)
+            page.locator("#token").press("Enter")
+            expect(first.locator("b")).to_have_text("0 / 4")
+            page.locator("#file").set_input_files(view)
+            expect(page.locator("#message")).to_contain_text("未获授权")
+            expect(page.locator("article b")).to_have_text(["0 / 4"])
+            expect(first.locator("details")).to_be_hidden()
+            expect(first.locator(".queue")).to_be_hidden()
+            one.update(viewer=progress + ["research-window"], generation=2)
+            access.write_text(json.dumps({"run-01": one, "run-02": two}))
+            first.locator(".row button").click()
+            expect(first.locator("details")).to_be_visible()
+            one.update(viewer=progress, generation=3)
+            access.write_text(json.dumps({"run-01": one, "run-02": two}))
+            first.locator(".row button").click()
+            expect(first.locator("b")).to_have_text("0 / 4")
+            expect(first.locator("details")).to_be_hidden()
+            browser.close()
+
     def test_generation_change_between_queries(self):
         sp, grid = self.prepare()
         sp("a", "research-create", "layout", data=grid)

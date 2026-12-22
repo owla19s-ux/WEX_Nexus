@@ -38,6 +38,7 @@ struct Plan {
 
 #[derive(Serialize)]
 struct Observation {
+    actions: Vec<Operation>,
     generation: String,
     provider: &'static str,
     run: &'static str,
@@ -53,8 +54,41 @@ struct Grant {
     directory_id: Option<String>,
     generation: u64,
     directory: Option<PathBuf>,
-    owner: bool,
-    viewer: bool,
+    owner: Permissions,
+    viewer: Permissions,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum Operation {
+    Progress,
+    ResearchStatus,
+    ResearchWindow,
+    ResearchQueueStatus,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(untagged)]
+enum Permissions {
+    All(bool),
+    Only(Vec<Operation>),
+}
+
+impl Permissions {
+    fn permits(&self, operation: Operation) -> bool {
+        match self {
+            Self::All(enabled) => *enabled,
+            Self::Only(list) => {
+                // Progress reads the plan, and the queue embeds its status.
+                let needs_plan = matches!(
+                    operation,
+                    Operation::Progress | Operation::ResearchQueueStatus
+                );
+                list.contains(&operation)
+                    && (!needs_plan || list.contains(&Operation::ResearchStatus))
+            }
+        }
+    }
 }
 
 // Omitting the pin keeps legacy configurations valid. Explicit null must fail closed.
@@ -86,32 +120,84 @@ const RUNS: [Run; 2] = [
 
 type Grants = std::collections::HashMap<String, Grant>;
 
+// A normal HashMap deserializer silently lets the last duplicate replace a denial.
+struct UniqueGrants;
+
+impl<'de> serde::de::Visitor<'de> for UniqueGrants {
+    type Value = Grants;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("one access entry per run")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Grants, M::Error> {
+        let mut rules = Grants::new();
+        while let Some((run, grant)) = map.next_entry()? {
+            if rules.insert(run, grant).is_some() {
+                return Err(serde::de::Error::custom("duplicate run"));
+            }
+        }
+        Ok(rules)
+    }
+}
+
 async fn grants(server: &Server) -> Result<Option<Grants>, Error> {
     let Some(path) = &server.access else {
         return Ok(None);
     };
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "access_unavailable");
     let bytes = tokio::fs::read(path).await.map_err(|_| unavailable)?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| unavailable)
+    let mut reader = serde_json::Deserializer::from_slice(&bytes);
+    let rules =
+        serde::Deserializer::deserialize_map(&mut reader, UniqueGrants).map_err(|_| unavailable)?;
+    reader.end().map_err(|_| unavailable)?;
+    Ok(Some(rules))
 }
 
-fn allowed(run: &Run, owner: bool, policy: Option<&Grants>) -> bool {
-    (owner || !run.owner_only)
-        && policy.is_none_or(|rules| {
-            rules
-                .get(run.id)
-                .is_some_and(|g| if owner { g.owner } else { g.viewer })
-        })
+fn supported(server: &Server) -> &'static [Operation] {
+    use Operation::*;
+    if server.binary.is_some() {
+        &[
+            Progress,
+            ResearchStatus,
+            ResearchWindow,
+            ResearchQueueStatus,
+        ]
+    } else {
+        &[Progress, ResearchStatus]
+    }
 }
 
-async fn grant(server: &Server, run: &Run, owner: bool) -> Result<Option<Grant>, Error> {
+fn permitted(server: &Server, run: &Run, owner: bool, policy: Option<&Grants>) -> Vec<Operation> {
+    if run.owner_only && !owner {
+        return vec![];
+    }
+    let Some(rules) = policy else {
+        return supported(server).to_vec();
+    };
+    let Some(rule) = rules.get(run.id) else {
+        return vec![];
+    };
+    let permissions = if owner { &rule.owner } else { &rule.viewer };
+    supported(server)
+        .iter()
+        .copied()
+        .filter(|op| permissions.permits(*op))
+        .collect()
+}
+
+async fn grant(
+    server: &Server,
+    run: &Run,
+    owner: bool,
+    operation: Operation,
+) -> Result<(Option<Grant>, Vec<Operation>), Error> {
     let policy = grants(server).await?;
-    if !allowed(run, owner, policy.as_ref()) {
+    let actions = permitted(server, run, owner, policy.as_ref());
+    if !actions.contains(&operation) {
         return Err((StatusCode::FORBIDDEN, "denied"));
     }
-    Ok(policy.and_then(|mut rules| rules.remove(run.id)))
+    Ok((policy.and_then(|mut rules| rules.remove(run.id)), actions))
 }
 
 async fn read_fixture(dir: &std::path::Path, source: &str) -> Result<Value, Error> {
@@ -146,18 +232,21 @@ type Reply<T> = Result<([(header::HeaderName, &'static str); 1], Json<T>), Error
 async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
     let owner = authenticate(&server, &headers, &uri)?;
     let policy = grants(&server).await?;
-    let runs: Vec<_> = RUNS
-        .iter()
-        .filter(|r| allowed(r, owner, policy.as_ref()))
-        .map(|r| r.id)
-        .collect();
-    let mut actions = vec!["progress", "research-status"];
-    if server.binary.is_some() {
-        actions.extend(["research-window", "research-queue-status"]);
+    let mut by_run = std::collections::BTreeMap::new();
+    for run in &RUNS {
+        let actions = permitted(&server, run, owner, policy.as_ref());
+        if !actions.is_empty() {
+            by_run.insert(run.id, actions);
+        }
     }
+    let runs: Vec<_> = by_run.keys().collect();
+    let actions: Vec<_> = supported(&server)
+        .iter()
+        .filter(|op| by_run.values().any(|list| list.contains(op)))
+        .collect();
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({"runs":runs,"actions":actions})),
+        Json(serde_json::json!({"runs":runs,"actions":actions,"actions_by_run":by_run})),
     ))
 }
 
@@ -166,18 +255,23 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     // Static registry. No request text is joined onto a filesystem path.
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
-    let (action, reference) = match parts.as_slice() {
-        ["", "progress", r] => (Action::Status, *r),
-        ["", "research-status", r] => (Action::Status, *r),
-        ["", "research-queue-status", r] => (Action::Queue, *r),
-        ["", "research-window", r, i] if i.bytes().all(|b| b.is_ascii_digit()) => {
-            (Action::Window(i.parse().map_err(|_| unknown)?), *r)
-        }
+    let (operation, action, reference) = match parts.as_slice() {
+        ["", "progress", r] => (Operation::Progress, Action::Status, *r),
+        ["", "research-status", r] => (Operation::ResearchStatus, Action::Status, *r),
+        ["", "research-queue-status", r] => (Operation::ResearchQueueStatus, Action::Queue, *r),
+        ["", "research-window", r, i] if i.bytes().all(|b| b.is_ascii_digit()) => (
+            Operation::ResearchWindow,
+            Action::Window(i.parse().map_err(|_| unknown)?),
+            *r,
+        ),
         _ => return Err(unknown),
     };
     let entry = RUNS.iter().find(|r| r.id == reference).ok_or(unknown)?;
     let (run, directory, source) = (entry.id, entry.folder, entry.source);
-    let initial = grant(&server, entry, owner).await?;
+    if !supported(&server).contains(&operation) {
+        return Err(unknown);
+    }
+    let (initial, actions) = grant(&server, entry, owner, operation).await?;
     // Keep u64 generations opaque to clients with floating-point JSON numbers.
     let generation = initial
         .as_ref()
@@ -210,13 +304,13 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     };
     let identity_result = binding.verify().await;
     // An upstream failure must not mask a revocation during the query.
-    if initial != grant(&server, entry, owner).await? {
+    if initial != grant(&server, entry, owner, operation).await?.0 {
         return Err((StatusCode::CONFLICT, "stale_response"));
     }
     identity_result?;
     let mut plan = result?;
     server.registry.bind(run, binding)?;
-    if parts[1] == "progress" {
+    if operation == Operation::Progress {
         let p: Plan = serde_json::from_value(plan)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
         let counts = progress::Counts {
@@ -237,6 +331,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Observation {
+            actions,
             generation,
             run,
             status: plan,

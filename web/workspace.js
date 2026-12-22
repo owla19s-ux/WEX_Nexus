@@ -5,7 +5,7 @@ const input = $("#token");
 let cards = [];
 let discovery = null;
 let selection = null;
-let actions = [];
+
 
 function createCard(run) {
   const element = $("template").content.firstElementChild.cloneNode(true);
@@ -57,7 +57,7 @@ function disconnect(message) {
   clearCards();
 }
 
-function render({find}, status, provider) {
+function render({find, actions}, status, provider) {
   const {summary, source, read_at_ms, finished} = status;
   const labels = ["成功", "失败", "中断", "尚无终态"];
   const counts = [summary.completed, summary.failed, summary.interrupted, summary.without_terminal_state];
@@ -189,6 +189,7 @@ async function read(card) {
     const data = await response.json();
     if (card.request !== controller) return;
     if (data.run !== card.run) return reset(card, "运行引用不符", true);
+    card.actions = data.actions;
     card.generation = data.generation;
     render(card, data.status, data.provider);
   } catch {
@@ -224,9 +225,7 @@ async function refresh() {
     if (!response.ok) throw Error("discovery");
     const catalog = await response.json();
     if (controller !== discovery) return;
-    actions = catalog.actions;
-    if (!actions.includes("progress")) throw Error("progress");
-    const runs = catalog.runs;
+    const runs = catalog.runs.filter(run => catalog.actions_by_run[run].includes("progress"));
     const visible = selection === null ? runs : selection.filter(run => runs.includes(run));
     const chooser = $("#choose");
     chooser.hidden = runs.length === 0;

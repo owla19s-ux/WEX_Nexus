@@ -76,7 +76,9 @@ class ReadOnly(unittest.TestCase):
             self.query(client, path + "?run=run-02", OWNER, 400)
             self.query(client, path, OWNER, 405, "POST")
             viewer = self.query(client, path, VIEWER)
-            self.assertEqual(viewer, {"runs": ["run-01"], "actions": ["progress", "research-status"]})
+            self.assertEqual(viewer["runs"], ["run-01"])
+            self.assertEqual(viewer["actions"], ["progress", "research-status"])
+            self.assertEqual(viewer["actions_by_run"], {"run-01": viewer["actions"]})
             self.assertEqual(self.query(client, path, OWNER)["runs"], ["run-01", "run-02"])
             access.write_text("{}")
             self.assertEqual(self.query(client, path, OWNER)["runs"], [])
@@ -87,6 +89,47 @@ class ReadOnly(unittest.TestCase):
             catalog = self.query(self.client(address), path, VIEWER)
             self.assertEqual(catalog["actions"], ["progress", "research-status",
                                                   "research-window", "research-queue-status"])
+
+    def test_duplicate_access_rules_fail_closed(self):
+        access = self.root / "access.json"
+        denied = json.dumps(dict(generation=2, owner=True, viewer=False))
+        allowed = json.dumps(dict(generation=1, owner=True, viewer=True))
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            for first, last in [(denied, allowed), (allowed, denied)]:
+                access.write_text('{"run-01":' + first + ',"run-01":' + last + '}')
+                self.query(client, "/capabilities", VIEWER, 503)
+                self.query(client, A, VIEWER, 503)
+            access.write_text('{"run-01":' + denied + '}')
+            self.query(client, A, VIEWER, 403)
+            self.query(client, A, OWNER)
+
+    def test_action_permissions(self):
+        access = self.root / "access.json"
+        def allow(actions):
+            rule = dict(generation=1, owner=True, viewer=actions)
+            access.write_text(json.dumps({"run-01": rule, "run-02": rule}))
+
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            allow(["research-status"])
+            self.query(client, A, VIEWER)
+            self.query(client, "/progress/run-01", VIEWER, 403)
+            self.query(client, "/progress/run-01", OWNER)
+            catalog = self.query(client, "/capabilities", VIEWER)
+            self.assertEqual(catalog["actions_by_run"], {"run-01": ["research-status"]})
+            for actions in [[], ["progress"], ["research-queue-status"]]:
+                allow(actions)
+                self.assertEqual(self.query(client, "/capabilities", VIEWER)["runs"], [])
+                for path in [A, B, "/progress/run-01"]:
+                    self.query(client, path, VIEWER, 403)
+            allow(["research-status", "progress"])
+            self.query(client, "/progress/run-01", VIEWER)
+            self.query(client, "/research-window/run-01/0", VIEWER, 404)
+            for invalid in [["unknown"], "true", None]:
+                allow(invalid)
+                self.query(client, "/capabilities", VIEWER, 503)
+                self.query(client, A, VIEWER, 503)
 
     def test_clients_and_restart(self):
         def snapshot():

@@ -279,6 +279,47 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.query(client, path, api.VIEWER, 503)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_revoke_only_progress_during_read(self):
+        self.register()
+        access = self.root / "access.json"
+        rule = dict(owner=True, viewer=["research-status", "progress"], generation=1)
+        access.write_text(json.dumps({"run-01": rule}))
+        binary = self.root / "stub"
+        binary.write_text("""#!/bin/sh
+echo '{"run-01":{"owner":true,"viewer":["research-status"],"generation":2}}' > "$1/../access.json"
+echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+""")
+        binary.chmod(0o700)
+        with api.service(self.root, binary, access) as address:
+            client = self.client(address)
+            self.assertEqual(self.query(client, "/progress/run-01", api.VIEWER, 403), b"denied")
+            raw = self.query(client, api.A, api.VIEWER)
+            self.assertEqual(raw["actions"], ["research-status"])
+            self.assertEqual(raw["status"]["completed"], 3)
+
+    @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
+    def test_live_action_scope(self):
+        sp, grid = self.prepare()
+        sp("a", "research-create", "layout", data=grid)
+        sp("a", "research-queue-create", "demo", data=b'{"plans":["layout"],"budget":4}')
+        access = self.root / "access.json"
+        grant = dict(owner=True, viewer=["research-window", "research-queue-status"], generation=1)
+        access.write_text(json.dumps({"run-01": grant}))
+        queue = "/research-queue-status/run-01"
+        window = "/research-window/run-01/0"
+        with api.service(self.root, RUNTIME, access) as address:
+            client = self.client(address)
+            self.query(client, queue, api.OWNER)
+            self.query(client, queue, api.VIEWER, 403)
+            self.query(client, api.A, api.VIEWER, 403)
+            self.query(client, window, api.VIEWER)
+            grant.update(generation=2, viewer=["research-status", "research-queue-status"])
+            access.write_text(json.dumps({"run-01": grant}))
+            self.query(client, queue, api.VIEWER)
+            self.query(client, window, api.VIEWER, 403)
+            self.query(client, "/progress/run-01", api.VIEWER, 403)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_source_and_access_changes_during_query(self):
         self.register()
         access = self.root / "access.json"

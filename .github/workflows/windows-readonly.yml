@@ -29,4 +29,4 @@ jobs:
         run: |
           $env:WEX_RUNTIME = (Resolve-Path upstream/wex-server/target/debug/wex-runtime.exe).Path
           $env:WEX_GRID = (Resolve-Path upstream/docs/research/grid.json).Path
-          python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_rebind_moved_plan Runtime.test_real_runtime Runtime.test_retry_in_isolation
+          python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_rebind_moved_plan Runtime.test_live_action_scope Runtime.test_real_runtime Runtime.test_retry_in_isolation
