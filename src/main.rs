@@ -1,3 +1,4 @@
+mod composition;
 mod identity;
 mod progress;
 mod sp;
@@ -16,6 +17,7 @@ use tokio::net::TcpListener;
 
 #[derive(Clone)]
 struct Server {
+    recipes: std::sync::Arc<composition::Catalog>,
     registry: std::sync::Arc<identity::Registry>,
     root: PathBuf,
     binary: Option<PathBuf>,
@@ -244,9 +246,19 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
         .iter()
         .filter(|op| by_run.values().any(|list| list.contains(op)))
         .collect();
+    let recipes = if by_run
+        .values()
+        .any(|list| list.contains(&Operation::Progress))
+    {
+        serde_json::json!(&*server.recipes)
+    } else {
+        serde_json::json!({})
+    };
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({"runs":runs,"actions":actions,"actions_by_run":by_run})),
+        Json(
+            serde_json::json!({"runs":runs,"actions":actions,"actions_by_run":by_run,"compositions":recipes}),
+        ),
     ))
 }
 
@@ -256,6 +268,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
     let (operation, action, reference) = match parts.as_slice() {
+        ["", "compositions", _, r] => (Operation::Progress, Action::Status, *r),
         ["", "progress", r] => (Operation::Progress, Action::Status, *r),
         ["", "research-status", r] => (Operation::ResearchStatus, Action::Status, *r),
         ["", "research-queue-status", r] => (Operation::ResearchQueueStatus, Action::Queue, *r),
@@ -272,6 +285,16 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         return Err(unknown);
     }
     let (initial, actions) = grant(&server, entry, owner, operation).await?;
+    let output = match parts.as_slice() {
+        ["", "compositions", name, _] => {
+            server
+                .recipes
+                .get(*name)
+                .ok_or((StatusCode::NOT_FOUND, "unknown_composition"))?
+                .output
+        }
+        _ => composition::Output::Summary,
+    };
     // Keep u64 generations opaque to clients with floating-point JSON numbers.
     let generation = initial
         .as_ref()
@@ -313,20 +336,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     if operation == Operation::Progress {
         let p: Plan = serde_json::from_value(plan)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
-        let counts = progress::Counts {
-            total: p.total,
-            completed: p.completed,
-            failed: p.failed,
-            interrupted: p.interrupted,
-        };
-        let summary = counts
-            .summarize()
-            .ok_or((StatusCode::BAD_GATEWAY, "invalid_counts"))?;
-        let read_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "clock_error"))?
-            .as_millis();
-        plan = serde_json::json!({"source":p.source,"read_at_ms":read_at,"finished":p.finished,"summary":summary});
+        plan = output.apply(p)?;
     }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -391,7 +401,12 @@ async fn main() -> std::io::Result<()> {
             "set absolute runtime and explicit data root"
         );
     }
+    let recipes = match env::var_os("NEXUS_COMPOSITIONS") {
+        Some(path) => composition::compile(&std::fs::read(path)?)?,
+        None => composition::compile(include_bytes!("../compositions.json"))?,
+    };
     let server = Server {
+        recipes: recipes.into(),
         registry: Default::default(),
         binary,
         access: env::var_os("NEXUS_ACCESS").map(PathBuf::from),
@@ -404,6 +419,7 @@ async fn main() -> std::io::Result<()> {
     assert!(server.owner != server.viewer, "sessions must differ");
     let app = Router::new()
         .route("/capabilities", get(capabilities))
+        .route("/compositions/{name}/{run}", get(status))
         .route("/progress/{run}", get(status))
         .route("/research-status/{run}", get(status))
         .route("/research-queue-status/{run}", get(status))

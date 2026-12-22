@@ -54,3 +54,6 @@ summary { cursor:pointer; color:#146452; font-weight:600 }
 #choose label { display:flex; align-items:center; gap:6px; cursor:pointer; font:16px monospace }
 #choose input { width:18px; height:18px; accent-color:#146452; margin:0 }
 article:only-child { grid-column:1/-1 }
+#mode { font-size:14px; color:#42554b }
+#recipe { margin-left:8px; border:1px solid #bac8c0; border-radius:6px; padding:7px; background:white; color:#143d35; font:inherit; max-width:70% }
+.description:not(:empty) { margin-top:18px; padding:12px 14px; background:#eef5f0; border-left:3px solid #147661; font-size:15px }

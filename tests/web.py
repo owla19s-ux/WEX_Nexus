@@ -138,6 +138,64 @@ class LiveWorkspace(unittest.TestCase):
     register = runtime.Runtime.register
     prepare = runtime.Runtime.prepare
 
+    def test_named_view_across_sessions(self):
+        sp, grid = self.prepare()
+        for folder in ("a", "b"):
+            sp(folder, "research-create", "layout", data=grid)
+        sp("a", "research-local-step", "layout", "128")
+        view = self.root.parent / "brief.json"
+        before, _ = runtime.snapshot(self.root)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            with api.service(self.root, runtime.RUNTIME) as address:
+                page = browser.new_page()
+                page.goto("http://" + address)
+                page.locator("#token").fill(api.OWNER)
+                page.locator("#token").press("Enter")
+                page.locator("#recipe").select_option("brief")
+                notes = page.locator(".description")
+                expect(notes.first).to_contain_text("尚无终态 1 项")
+                expect(notes.last).to_contain_text("尚无终态 4 项")
+                with page.expect_download() as download:
+                    page.locator("#save").click()
+                download.value.save_as(view)
+                self.assertEqual(json.loads(view.read_text()), dict(
+                    format="wex-progress-v2", composition="brief",
+                    steps=["research-status", "summarize", "describe"], runs=["run-01", "run-02"]))
+                page.locator("#leave").click()
+                page.locator("#token").fill(api.VIEWER)
+                page.locator("#token").press("Enter")
+                expect(page.locator("article b")).to_have_text(["3 / 4"])
+                page.locator("#file").set_input_files(view)
+                expect(page.locator("#message")).to_contain_text("未获授权")
+                expect(notes).to_have_count(1)
+                expect(notes).to_contain_text("尚无终态 1 项")
+                changed = json.loads(view.read_text())
+                changed["steps"][-1] = "exceptions"
+                other = view.with_name("other.json")
+                other.write_text(json.dumps(changed))
+                page.locator("#file").set_input_files(other)
+                expect(page.locator("#message")).to_contain_text("步骤已变化")
+                expect(page.locator("article")).to_have_count(0)
+                page.locator("#recipe").select_option("brief")
+                expect(notes).to_contain_text("尚无终态 1 项")
+                page.close()
+            empty = self.root.parent / "empty.json"
+            empty.write_text("[]")
+            with api.service(self.root, runtime.RUNTIME, compositions=empty) as address:
+                page = browser.new_page()
+                page.goto("http://" + address)
+                page.locator("#token").fill(api.VIEWER)
+                page.locator("#token").press("Enter")
+                expect(page.locator("article b")).to_have_text(["3 / 4"])
+                page.locator("#file").set_input_files(view)
+                expect(page.locator("#message")).to_contain_text("未登记")
+                expect(page.locator("article")).to_have_count(0)
+                page.locator("#recipe").select_option("")
+                expect(page.locator("article b")).to_have_text(["3 / 4"])
+            browser.close()
+        self.assertEqual(runtime.snapshot(self.root)[0], before)
+
     def test_reuse_fixture_selection_with_live_sp(self):
         view = self.root / "selection.json"
         with sync_playwright() as pw:

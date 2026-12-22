@@ -1,0 +1,4 @@
+[
+  {"id":"brief","label":"进度说明","steps":["research-status","summarize","describe"]},
+  {"id":"exceptions","label":"失败与中断","steps":["research-status","summarize","exceptions"]}
+]

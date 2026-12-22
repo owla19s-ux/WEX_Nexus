@@ -23,6 +23,7 @@
 <button class="light" id="load">载入对照</button>
 <input id="file" type="file" accept=".json" hidden>
 <button class="light" id="leave">断开会话</button></div>
+<label id="mode" hidden>查看方式 <select id="recipe"></select></label>
 <div id="choose" role="group" aria-label="选择运行" hidden></div>
 <p id="message" role="status">令牌仅在本页内存中使用。</p>
 <section aria-label="计划进度"></section>
@@ -34,6 +35,7 @@
 <div class="row"><div><b></b> 成功</div><span class="archive"></span></div>
 <svg viewBox="0 0 100 3" preserveAspectRatio="none" aria-hidden="true"></svg>
 <dl></dl>
+<p class="description"></p>
 <footer></footer>
 <details hidden>
 <summary>查看局部批次</summary>

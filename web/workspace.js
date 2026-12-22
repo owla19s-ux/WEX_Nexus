@@ -5,6 +5,8 @@ const input = $("#token");
 let cards = [];
 let discovery = null;
 let selection = null;
+let recipe = "";
+let steps = null;
 
 
 function createCard(run) {
@@ -37,7 +39,7 @@ function reset(card, message, error = false) {
   find("details").open = false;
   find("details").hidden = true;
   find(".details").hidden = true;
-  for (const selector of ["b", ".archive", "svg", "dl", "footer"]) {
+  for (const selector of ["b", ".archive", "svg", "dl", ".description", "footer"]) {
     find(selector).replaceChildren();
   }
   find(".note").textContent = message;
@@ -54,6 +56,8 @@ function disconnect(message) {
   discovery?.abort();
   discovery = null;
   selection = null;
+  recipe = "";
+  steps = null;
   clearCards();
 }
 
@@ -81,6 +85,7 @@ function render({find, actions}, status, provider) {
     dd.textContent = count;
     find("dl").append(dt, dd);
   });
+  find(".description").textContent = status.description || "";
   find("footer").textContent = "读取于 " + new Date(read_at_ms).toLocaleString("zh-CN");
   find(".queue").hidden = !actions.includes("research-queue-status");
   find("details").hidden = !actions.includes("research-window") || !summary.total;
@@ -180,7 +185,8 @@ async function read(card) {
   card.request = controller;
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const response = await fetch("/progress/" + card.run, {
+    const path = recipe ? "/compositions/" + recipe + "/" : "/progress/";
+    const response = await fetch(path + card.run, {
       headers: {Authorization: "Bearer " + token},
       signal: controller.signal, cache: "no-store", redirect: "error"
     });
@@ -204,6 +210,8 @@ function clearCards() {
   cards = [];
   $("section").replaceChildren();
   $("#save").disabled = true;
+  $("#mode").hidden = true;
+  $("#recipe").replaceChildren();
   $("#choose").replaceChildren();
   $("#choose").hidden = true;
 }
@@ -226,6 +234,27 @@ async function refresh() {
     const catalog = await response.json();
     if (controller !== discovery) return;
     const runs = catalog.runs.filter(run => catalog.actions_by_run[run].includes("progress"));
+    const select = $("#recipe");
+    select.add(new Option("进度计数", ""));
+    for (const [id, item] of Object.entries(catalog.compositions)) {
+      select.add(new Option(item.label, id));
+    }
+    $("#mode").hidden = !runs.length || (!recipe && select.length === 1);
+    if (runs.length && recipe) {
+      const found = Object.hasOwn(catalog.compositions, recipe);
+      const current = found && catalog.compositions[recipe].steps;
+      if (!found || (steps && JSON.stringify(steps) !== JSON.stringify(current))) {
+        const missing = new Option("组合不可用", "!");
+        missing.disabled = true;
+        select.add(missing);
+        missing.selected = true;
+        $("#message").textContent = found ? "组合步骤已变化，请重新选择查看方式。" :
+          "本机未登记此组合，请选择其他查看方式。";
+        return;
+      }
+      steps = current;
+    }
+    select.value = recipe;
     const visible = selection === null ? runs : selection.filter(run => runs.includes(run));
     const chooser = $("#choose");
     chooser.hidden = runs.length === 0;
@@ -258,8 +287,19 @@ async function refresh() {
   }
 }
 
+$("#recipe").onchange = event => {
+  steps = null;
+  recipe = event.target.value;
+  refresh();
+};
+
 $("#save").onclick = () => {
   const view = {format: "wex-progress-v1", runs: cards.map(card => card.run)};
+  if (recipe) {
+    view.format = "wex-progress-v2";
+    view.composition = recipe;
+    view.steps = steps;
+  }
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([JSON.stringify(view)], {type: "application/json"}));
   link.download = "wex-progress.json";
@@ -277,10 +317,16 @@ $("#file").onchange = async event => {
     if (file.size > 4096) throw Error("size");
     const view = JSON.parse(await file.text());
     if (discovery !== session) return;
-    if (view.format !== "wex-progress-v1" || Object.keys(view).length !== 2 ||
+    const legacy = view.format === "wex-progress-v1" && Object.keys(view).length === 2;
+    const named = view.format === "wex-progress-v2" && Object.keys(view).length === 4 &&
+      Array.isArray(view.steps) && view.steps.every(step => typeof step === "string") &&
+      typeof view.composition === "string" && /^[a-z0-9-]{1,48}$/.test(view.composition);
+    if ((!legacy && !named) ||
         !Array.isArray(view.runs) || !view.runs.length ||
         view.runs.some(run => typeof run !== "string" || !/^run-[0-9]+$/.test(run)) ||
         new Set(view.runs).size !== view.runs.length) throw Error("format");
+    steps = named ? view.steps : null;
+    recipe = named ? view.composition : "";
     selection = view.runs;
     refresh();
   } catch {

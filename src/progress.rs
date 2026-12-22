@@ -31,6 +31,30 @@ impl Counts {
     }
 }
 
+impl Summary {
+    pub fn describe(&self) -> String {
+        let c = &self.counts;
+        format!(
+            "共 {} 项，成功 {} 项，失败 {} 项，中断 {} 项，尚无终态 {} 项。",
+            c.total, c.completed, c.failed, c.interrupted, self.without_terminal_state
+        )
+    }
+
+    pub fn exceptions(&self) -> String {
+        let c = &self.counts;
+        if c.failed == 0 && c.interrupted == 0 {
+            "当前没有失败或中断记录。".to_owned()
+        } else {
+            format!(
+                "失败 {} 项，中断 {} 项，合计 {} 项。",
+                c.failed,
+                c.interrupted,
+                c.failed + c.interrupted
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

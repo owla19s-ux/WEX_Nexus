@@ -20,10 +20,13 @@ def directory_id(path):
 
 
 @contextmanager
-def service(root, runtime=None, access=None):
+def service(root, runtime=None, access=None, compositions=None):
     env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(root))
     env.pop("NEXUS_SP_BIN", None)
     env.pop("NEXUS_ACCESS", None)
+    env.pop("NEXUS_COMPOSITIONS", None)
+    if compositions:
+        env["NEXUS_COMPOSITIONS"] = str(compositions)
     if access:
         env["NEXUS_ACCESS"] = str(access)
     if runtime:
@@ -64,6 +67,39 @@ class ReadOnly(unittest.TestCase):
             return json.loads(body)
         self.assertNotIn(str(self.root).encode(), body)
         return body
+
+    def test_named_compositions(self):
+        rule = dict(owner=True, viewer=True, generation=1)
+        access = self.root / "access.json"
+        access.write_text(json.dumps({"run-01": rule, "run-02": rule}))
+        path = "/compositions/brief/run-01"
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            self.query(client, path, None, 401)
+            self.query(client, path + "?path=/tmp", OWNER, 400)
+            self.query(client, "/compositions/other/run-01", OWNER, 404)
+            self.query(client, "/compositions/brief/run-02", VIEWER, 403)
+            first = self.query(client, path, VIEWER)["status"]
+            self.assertIn("尚无终态 1 项", first["description"])
+            self.assertEqual(first["source"], "alpha")
+            self.assertEqual(first["summary"], self.query(client, "/progress/run-01", VIEWER)["status"]["summary"])
+            limited = dict(rule, viewer=["research-status"])
+            access.write_text(json.dumps({"run-01": limited, "run-02": rule}))
+            self.query(client, path, VIEWER, 403)
+            self.assertEqual(self.query(client, "/capabilities", VIEWER)["compositions"], {})
+            access.write_text(json.dumps({"run-02": rule}))
+            self.query(client, path, OWNER, 403)
+            second = self.query(client, "/compositions/exceptions/run-02", OWNER)["status"]
+            self.assertTrue(second["finished"])
+            self.assertIn("合计 2 项", second["description"])
+        recipes = self.root / "recipes.json"
+        recipes.write_text(json.dumps([dict(id="custom", label="Custom", steps=["research-status", "summarize"])]))
+        with service(self.root, compositions=recipes) as address:
+            client = self.client(address)
+            self.query(client, path, OWNER, 404)
+            custom = self.query(client, "/compositions/custom/run-01", OWNER)["status"]
+            self.assertNotIn("description", custom)
+            self.assertEqual(custom["summary"], first["summary"])
 
     def test_capability_scope_and_revocation(self):
         path = "/capabilities"
