@@ -8,6 +8,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 OWNER, VIEWER = secrets.token_hex(24), secrets.token_hex(24)
@@ -73,6 +74,45 @@ class ReadOnly(unittest.TestCase):
             return json.loads(body)
         self.assertNotIn(str(self.root).encode(), body)
         return body
+
+    def test_service_diagnostics_are_owner_only(self):
+        path = "/runtime/services"
+        with service(self.root) as address:
+            client = self.client(address)
+            self.query(client, path, None, 401)
+            self.query(client, path, VIEWER, 403)
+            self.query(client, path + "?detail=true", OWNER, 400)
+            self.query(client, path, OWNER, 405, method="POST")
+            ready = dict(state="ready", needs=[], missing=[])
+            self.assertEqual(self.query(client, path, OWNER), {
+                "composition_reload": "disabled",
+                "services": {"runs": ready, "recipes": ready,
+                             "workspace": dict(ready, needs=["runs", "recipes"])},
+            })
+
+    def test_reload_health_and_recovery(self):
+        config = self.root / "recipes.json"
+        shutil.copyfile("compositions.json", config)
+        with service(self.root, compositions=config, reload=True) as address:
+            client = self.client(address)
+
+            def expect(state):
+                deadline = time.monotonic() + 4
+                while True:
+                    report = self.query(client, "/runtime/services", OWNER)
+                    self.assertEqual(report["services"]["workspace"]["state"], "ready")
+                    if report["composition_reload"] == state:
+                        return
+                    self.assertLess(time.monotonic(), deadline, report)
+                    time.sleep(0.05)
+
+            expect("healthy")
+            config.write_text("[")
+            expect("rejected")
+            self.query(client, "/compositions/overview/run-01", OWNER)
+            config.write_text("[]")
+            expect("healthy")
+            self.query(client, "/compositions/overview/run-01", OWNER, 404)
 
     def test_steps_follow_permissions(self):
         access = self.root / "access.json"

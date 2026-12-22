@@ -84,6 +84,10 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 `curl -H "Authorization: Bearer $NEXUS_VIEWER" "$BASE/research-status/run-01"`。
 请勿提交令牌。两种会话都能读 run-01，仅 OWNER 可读 run-02。两者都没有写入口。更换令牌需重启。
 
+OWNER 可用 `GET /runtime/services` 查看进程内服务。每项列出直接依赖 `needs`、状态 `ready`、`waiting` 或 `failed`，以及等待中的依赖 `missing`。接口只核对 OWNER 会话，不读取运行授权文件，不返回运行数据、配置路径或工厂报错原文，也不探测 SP。VIEWER 请求返回 403。
+
+`composition_reload` 表示本地组合文件的监听状态。默认是 `disabled`，启用后首次加载成功或最近一次检查通过为 `healthy`。若出现 `rejected`，检查文件是否可读、定义是否有效，以及是否复用了步骤不同的 ID。此时旧目录仍可用，修复后自动恢复。若出现 `stopped`，监听任务已退出，检查服务日志并重启。状态不代表外部数据源在线。
+
 同一会话可用 `GET /capabilities` 获取 runs 和 actions。runs 只列出本次授权的运行，actions 是获准动作的并集，actions_by_run 按运行列出获准动作。判断单项权限时使用 actions_by_run。providers 和 compositions_by_run 按可见运行列出来源类型和兼容组合。compositions 中的 signatures 按步骤声明输入、输出和所需权限。发现过程不启动 SP，也不保证目录、程序或队列此刻在线。每次实际调用仍单独鉴权。
 
 服务端从可信目录 NEXUS_FIXTURES（默认 fixtures）读取 a/layout.json 与 b/layout.json。

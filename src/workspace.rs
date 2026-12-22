@@ -37,6 +37,26 @@ impl Runtime {
         Ok(Self(RwLock::new(scope)))
     }
 
+    pub fn diagnostics(&self) -> Result<serde_json::Value, Error> {
+        let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let mut services = serde_json::Map::new();
+        for (name, needs, state) in scope.services() {
+            // Factory errors may contain private configuration.
+            let (status, missing) = match state {
+                State::Ready => ("ready", vec![]),
+                State::Waiting(names) => ("waiting", names),
+                State::Failed(_) => ("failed", vec![]),
+            };
+            services.insert(
+                name.into(),
+                serde_json::json!({
+                    "state": status, "needs": needs, "missing": missing
+                }),
+            );
+        }
+        Ok(services.into())
+    }
+
     pub fn acquire(&self) -> Result<Lease, Error> {
         self.0
             .read()
@@ -103,6 +123,21 @@ fn workspace_tracks_catalog_lifetime() {
     assert!(runtime.validate(&next).is_ok());
     runtime.0.write().unwrap().remove("recipes").unwrap();
     assert_eq!(runtime.acquire().err(), Some(UNAVAILABLE));
+    let report = runtime.diagnostics().unwrap();
+    assert_eq!(report["workspace"]["state"], "waiting");
+    assert_eq!(
+        report["workspace"]["missing"],
+        serde_json::json!(["recipes"])
+    );
+    runtime
+        .0
+        .write()
+        .unwrap()
+        .register("broken", &[], |_| Err::<(), _>("private path".into()))
+        .unwrap();
+    let report = runtime.diagnostics().unwrap();
+    assert_eq!(report["broken"]["state"], "failed");
+    assert!(!report.to_string().contains("private path"));
     runtime
         .0
         .write()

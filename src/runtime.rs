@@ -62,6 +62,17 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// Registered services in provider-first order, including inactive entries.
+    pub fn services(&self) -> impl Iterator<Item = (&str, &[String], State)> {
+        self.order.iter().map(|name| {
+            (
+                name.as_str(),
+                self.entries[name].needs.as_slice(),
+                self.state(name).expect("registered service"),
+            )
+        })
+    }
+
     pub fn state(&self, name: &str) -> Option<State> {
         let e = self.entries.get(name)?;
         Some(if let Some(reason) = &e.failure {

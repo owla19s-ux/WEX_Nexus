@@ -12,6 +12,15 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Health {
+    Disabled,
+    Healthy,
+    Rejected,
+    Stopped,
+}
+
 pub struct Watcher {
     path: PathBuf,
     previous: Vec<u8>,
@@ -91,7 +100,7 @@ impl Watcher {
         Ok(changed)
     }
 
-    pub async fn run(mut self, runtime: Arc<Runtime>) {
+    pub async fn run(mut self, runtime: Arc<Runtime>, health: tokio::sync::watch::Sender<Health>) {
         let mut failed = false;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -115,7 +124,14 @@ impl Watcher {
                 }
                 _ => {}
             }
-            failed = result.is_err();
+            if failed != result.is_err() {
+                failed = result.is_err();
+                health.send_replace(if failed {
+                    Health::Rejected
+                } else {
+                    Health::Healthy
+                });
+            }
         }
     }
 }

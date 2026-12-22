@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 
 #[derive(Clone)]
 struct Server {
+    reload: Option<tokio::sync::watch::Receiver<reload::Health>>,
     runtime: std::sync::Arc<workspace::Runtime>,
     registry: std::sync::Arc<identity::Registry>,
     binary: Option<PathBuf>,
@@ -191,6 +192,24 @@ fn authenticate(server: &Server, headers: &HeaderMap, uri: &Uri) -> Result<bool,
 }
 
 type Reply<T> = Result<([(header::HeaderName, &'static str); 1], Json<T>), Error>;
+
+async fn diagnostics(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
+    if !authenticate(&server, &headers, &uri)? {
+        return Err((StatusCode::FORBIDDEN, "denied"));
+    }
+    let reload = match &server.reload {
+        None => reload::Health::Disabled,
+        Some(rx) if rx.has_changed().is_err() => reload::Health::Stopped,
+        Some(rx) => *rx.borrow(),
+    };
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "services": server.runtime.diagnostics()?,
+            "composition_reload": reload
+        })),
+    ))
+}
 
 async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
     let owner = authenticate(&server, &headers, &uri)?;
@@ -403,7 +422,9 @@ async fn main() -> std::io::Result<()> {
         binary.as_deref(),
         env::var_os("NEXUS_RUNS").map(PathBuf::from),
     )?;
+    let (health, receive) = tokio::sync::watch::channel(reload::Health::Healthy);
     let server = Server {
+        reload: watcher.as_ref().map(|_| receive),
         runtime: workspace::Runtime::new(runs, recipes)?.into(),
         registry: Default::default(),
         binary,
@@ -414,6 +435,7 @@ async fn main() -> std::io::Result<()> {
     assert!(server.owner != server.viewer, "sessions must differ");
     let runtime = server.runtime.clone();
     let app = Router::new()
+        .route("/runtime/services", get(diagnostics))
         .route("/capabilities", get(capabilities))
         .route("/compositions/{name}/{run}", get(status))
         .route("/read-counts/{run}", get(status))
@@ -424,7 +446,7 @@ async fn main() -> std::io::Result<()> {
         .with_state(server)
         .merge(web::routes());
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let task = watcher.map(|watcher| tokio::spawn(watcher.run(runtime)));
+    let task = watcher.map(|watcher| tokio::spawn(watcher.run(runtime, health)));
     println!("http://{}", listener.local_addr()?);
     let result = axum::serve(listener, app).await;
     if let Some(task) = task {
