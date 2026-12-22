@@ -1,8 +1,9 @@
 //! Typed, request-local resolution over the existing service lifecycle.
+pub mod catalog;
 use crate::runtime::{Lease, Scope};
 use std::{any::Any, collections::BTreeMap, sync::Arc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, serde::Serialize)]
 pub struct Contract {
     pub name: &'static str,
     pub version: u32,
