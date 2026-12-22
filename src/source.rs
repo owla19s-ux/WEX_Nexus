@@ -4,38 +4,117 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum Provider {
+#[derive(Clone)]
+enum PlanReader {
     Fixture,
-    WexSp,
+    Sp(Arc<Path>),
+}
+
+impl PlanReader {
+    async fn status(&self, dir: &Path, source: &str) -> Result<Value, Error> {
+        match self {
+            Self::Sp(binary) => sp::query(binary, dir, source, sp::Action::Status).await,
+            Self::Fixture => {
+                let bytes = read_small_file(&dir.join("layout.json")).await?;
+                let invalid = (StatusCode::BAD_GATEWAY, "invalid_status");
+                let p: Plan = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+                p.validate(source)?;
+                serde_json::to_value(p).map_err(|_| invalid)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Reader {
     Counts,
+    Plan(PlanReader),
+}
+
+enum Handler {
+    Progress(Reader),
+    ReadCounts(Reader),
+    Status(PlanReader),
+    Queue(Arc<Path>),
+    Window(Arc<Path>),
+}
+
+impl Handler {
+    fn operation(&self) -> Operation {
+        match self {
+            Self::Progress(_) => Operation::Progress,
+            Self::ReadCounts(_) => Operation::ReadCounts,
+            Self::Status(_) => Operation::ResearchStatus,
+            Self::Queue(_) => Operation::ResearchQueueStatus,
+            Self::Window(_) => Operation::ResearchWindow,
+        }
+    }
+}
+
+pub struct Provider {
+    pub name: &'static str,
+    handlers: BTreeMap<Operation, Handler>,
+}
+
+#[derive(Default)]
+struct Registry(BTreeMap<&'static str, Arc<Provider>>);
+
+impl Registry {
+    fn register(&mut self, name: &'static str, reader: Reader) -> io::Result<()> {
+        if name.is_empty() || self.0.contains_key(name) {
+            return Err(io::Error::other("invalid or duplicate provider"));
+        }
+        let mut handlers = vec![
+            Handler::Progress(reader.clone()),
+            Handler::ReadCounts(reader.clone()),
+        ];
+        if let Reader::Plan(plan) = reader {
+            if let PlanReader::Sp(binary) = &plan {
+                handlers.extend([
+                    Handler::Window(binary.clone()),
+                    Handler::Queue(binary.clone()),
+                ]);
+            }
+            handlers.push(Handler::Status(plan));
+        }
+        let handlers = handlers.into_iter().map(|h| (h.operation(), h)).collect();
+        self.0.insert(name, Arc::new(Provider { name, handlers }));
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Run {
+pub struct Run<P = Arc<Provider>> {
     pub id: String,
     pub directory: PathBuf,
     pub source: String,
     pub owner_only: bool,
-    pub provider: Provider,
+    pub provider: P,
 }
 
 pub fn load(root: PathBuf, binary: Option<&Path>, file: Option<PathBuf>) -> io::Result<Vec<Run>> {
     let invalid = || io::Error::other("invalid run registration");
-    let mut runs: Vec<Run> = if let Some(file) = file {
+    let mut registry = Registry::default();
+    registry.register("counts", Reader::Counts)?;
+    registry.register("fixture", Reader::Plan(PlanReader::Fixture))?;
+    if let Some(path) = binary {
+        registry.register("wex-sp", Reader::Plan(PlanReader::Sp(path.into())))?;
+    }
+    let mut runs: Vec<Run<String>> = if let Some(file) = file {
         serde_json::from_slice(&std::fs::read(file)?).map_err(|_| invalid())?
     } else {
         let provider = if binary.is_some() {
-            Provider::WexSp
+            "wex-sp"
         } else {
-            Provider::Fixture
+            "fixture"
         };
         [
             ("run-01", "a", "alpha", false),
@@ -47,7 +126,7 @@ pub fn load(root: PathBuf, binary: Option<&Path>, file: Option<PathBuf>) -> io::
             directory: folder.into(),
             source: source.into(),
             owner_only,
-            provider,
+            provider: provider.into(),
         })
         .collect()
     };
@@ -61,7 +140,6 @@ pub fn load(root: PathBuf, binary: Option<&Path>, file: Option<PathBuf>) -> io::
             || !ids.insert(r.id.clone())
             || r.source.trim().is_empty()
             || r.directory.as_os_str().is_empty()
-            || (r.provider == Provider::WexSp && binary.is_none())
             || (r.id == "run-02" && !r.owner_only)
         {
             return Err(invalid());
@@ -77,7 +155,21 @@ pub fn load(root: PathBuf, binary: Option<&Path>, file: Option<PathBuf>) -> io::
             r.directory = root.join(&r.directory);
         }
     }
-    Ok(runs)
+    runs.into_iter()
+        .map(|r| {
+            Ok(Run {
+                id: r.id,
+                directory: r.directory,
+                source: r.source,
+                owner_only: r.owner_only,
+                provider: registry
+                    .0
+                    .get(r.provider.as_str())
+                    .cloned()
+                    .ok_or_else(invalid)?,
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize, Serialize)]
@@ -104,51 +196,44 @@ pub struct Reading {
 }
 
 impl Run {
-    pub fn supported(&self) -> &'static [Operation] {
-        use Operation::*;
-        match self.provider {
-            Provider::WexSp => &[
-                Progress,
-                ResearchStatus,
-                ResearchWindow,
-                ResearchQueueStatus,
-                ReadCounts,
-            ],
-            Provider::Fixture => &[Progress, ResearchStatus, ReadCounts],
-            Provider::Counts => &[Progress, ReadCounts],
-        }
+    pub fn supports(&self, operation: Operation) -> bool {
+        self.provider.handlers.contains_key(&operation)
     }
 
-    pub async fn query(
+    pub fn supported(&self) -> impl Iterator<Item = Operation> + '_ {
+        self.provider.handlers.keys().copied()
+    }
+
+    pub async fn execute(
         &self,
-        binary: Option<&Path>,
         dir: &Path,
-        action: sp::Action,
+        operation: Operation,
+        index: Option<u64>,
+        recipe: Option<&crate::composition::Recipe>,
     ) -> Result<Value, Error> {
-        match self.provider {
-            Provider::WexSp => {
+        let unsupported = (StatusCode::NOT_FOUND, "unknown_run");
+        match self.provider.handlers.get(&operation).ok_or(unsupported)? {
+            Handler::Progress(reader) | Handler::ReadCounts(reader) => {
+                let reading = self.read_counts(dir, reader).await?;
+                crate::composition::apply(recipe, reading, operation == Operation::ReadCounts)
+            }
+            Handler::Status(plan) => plan.status(dir, &self.source).await,
+            Handler::Queue(binary) => sp::query(binary, dir, &self.source, sp::Action::Queue).await,
+            Handler::Window(binary) => {
                 sp::query(
-                    binary.ok_or((StatusCode::SERVICE_UNAVAILABLE, "runtime_unavailable"))?,
+                    binary,
                     dir,
                     &self.source,
-                    action,
+                    sp::Action::Window(index.ok_or(unsupported)?),
                 )
                 .await
             }
-            Provider::Fixture => {
-                let bytes = read_small_file(&dir.join("layout.json")).await?;
-                let invalid = (StatusCode::BAD_GATEWAY, "invalid_status");
-                let p: Plan = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-                p.validate(&self.source)?;
-                serde_json::to_value(p).map_err(|_| invalid)
-            }
-            Provider::Counts => Err((StatusCode::NOT_FOUND, "unsupported_action")),
         }
     }
 
-    pub async fn read_counts(&self, binary: Option<&Path>, dir: &Path) -> Result<Reading, Error> {
-        let doc: Document = match self.provider {
-            Provider::Counts => {
+    async fn read_counts(&self, dir: &Path, reader: &Reader) -> Result<Reading, Error> {
+        let doc: Document = match reader {
+            Reader::Counts => {
                 let bytes = read_small_file(&dir.join("counts.json")).await?;
                 let doc: Document = serde_json::from_slice(&bytes)
                     .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_population"))?;
@@ -157,8 +242,8 @@ impl Run {
                 }
                 doc
             }
-            Provider::Fixture | Provider::WexSp => {
-                let value = self.query(binary, dir, sp::Action::Status).await?;
+            Reader::Plan(plan) => {
+                let value = plan.status(dir, &self.source).await?;
                 let p: Plan = serde_json::from_value(value)
                     .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
                 Document {
@@ -211,4 +296,43 @@ async fn read_small_file(path: &Path) -> Result<Vec<u8>, Error> {
         return Err((StatusCode::BAD_GATEWAY, "output_limit"));
     }
     Ok(bytes)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn registration_controls_discovery_and_dispatch() {
+    let mut registry = Registry::default();
+    registry.register("tasks", Reader::Counts).unwrap();
+    assert!(registry
+        .register("tasks", Reader::Plan(PlanReader::Fixture))
+        .is_err());
+    let run = Run {
+        id: "run-03".into(),
+        directory: "fixtures/c".into(),
+        source: "tasks".into(),
+        owner_only: false,
+        provider: registry.0["tasks"].clone(),
+    };
+    let actions = crate::permitted(&run, false, None);
+    assert!(actions == [Operation::Progress, Operation::ReadCounts]);
+    for op in actions {
+        let output = run.execute(&run.directory, op, None, None).await.unwrap();
+        assert_eq!(output["source"], "tasks");
+        assert!(output[if op == Operation::Progress {
+            "summary"
+        } else {
+            "counts"
+        }]
+        .is_object());
+    }
+    for op in [
+        Operation::ResearchStatus,
+        Operation::ResearchQueueStatus,
+        Operation::ResearchWindow,
+    ] {
+        assert!(!run.supports(op));
+        assert_eq!(
+            run.execute(&run.directory, op, None, None).await.err(),
+            Some((StatusCode::NOT_FOUND, "unknown_run"))
+        );
+    }
 }

@@ -50,6 +50,8 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 | counts | [counts.json](fixtures/c/counts.json) 整体计数 |
 | wex-sp | 同一台机器上的 wex-runtime 查询 layout |
 
+服务启动时将每条运行记录绑定到本机已注册的提供方。能力发现、权限过滤与执行共用该提供方的操作表。未配置 NEXUS_SP_BIN 时不注册 wex-sp，登记表引用未注册名称会使启动失败。提供方由 Rust 代码注册，配置文件只能选择已有名称。
+
 接入真实 SP 时复制登记表示例到私有目录，将第一项改为 wex-sp，directory 指向已核对的 SP 目录，按下文设置 NEXUS_SP_BIN、NEXUS_FIXTURES 和来源标记。其余项仍可用文件。两类输入文件限 64 KiB。
 
 `GET /read-counts/run-03` 返回状态中的 source、scope、read_at_ms、finished 和 counts。独立文件要求 scope 为 whole，counts 严格包含 total、completed、failed、interrupted 四个非负整数。completed 只统计成功项。终态之和不可超过总数。finished 可省略，读取时为 null。局部范围、缺字段或计数冲突返回 502，来源错配返回 409。

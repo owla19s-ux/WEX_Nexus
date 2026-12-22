@@ -1,5 +1,5 @@
 mod source;
-use source::{Provider, Run};
+use source::Run;
 mod composition;
 mod identity;
 mod progress;
@@ -15,7 +15,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sp::Action;
 use std::{env, path::PathBuf};
 use tokio::net::TcpListener;
 
@@ -24,7 +23,6 @@ struct Server {
     reload: Option<tokio::sync::watch::Receiver<reload::Health>>,
     runtime: std::sync::Arc<workspace::Runtime>,
     registry: std::sync::Arc<identity::Registry>,
-    binary: Option<PathBuf>,
     access: Option<PathBuf>,
     owner: String,
     viewer: String,
@@ -48,7 +46,7 @@ struct Observation {
     composition: Option<composition::Receipt>,
     actions: Vec<Operation>,
     generation: String,
-    provider: Provider,
+    provider: &'static str,
     run: String,
     status: Value,
 }
@@ -84,19 +82,17 @@ enum Permissions {
 }
 
 impl Permissions {
-    fn actions(&self, supported: &[Operation]) -> Vec<Operation> {
+    fn actions(&self, run: &Run) -> Vec<Operation> {
         use Operation::*;
         // A grant cannot supply a prerequisite the provider does not implement.
         let available = |op| {
-            supported.contains(&op)
+            run.supports(op)
                 && match self {
                     Self::All(enabled) => *enabled,
                     Self::Only(list) => list.contains(&op),
                 }
         };
-        supported
-            .iter()
-            .copied()
+        run.supported()
             .filter(|&op| {
                 available(op)
                     && match op {
@@ -155,13 +151,13 @@ fn permitted(run: &Run, owner: bool, policy: Option<&Grants>) -> Vec<Operation> 
         return vec![];
     }
     let Some(rules) = policy else {
-        return Permissions::All(true).actions(run.supported());
+        return Permissions::All(true).actions(run);
     };
     let Some(rule) = rules.get(&run.id) else {
         return vec![];
     };
     let permissions = if owner { &rule.owner } else { &rule.viewer };
-    permissions.actions(run.supported())
+    permissions.actions(run)
 }
 
 async fn grant(
@@ -246,7 +242,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
             }
         }
         steps_by_run.insert(&run.id, composition::available_steps(&actions));
-        providers.insert(&run.id, run.provider);
+        providers.insert(&run.id, run.provider.name);
         recipes_by_run.insert(&run.id, names);
         by_run.insert(&run.id, actions);
     }
@@ -283,15 +279,15 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     // Static registry. No request text is joined onto a filesystem path.
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
-    let (operation, action, reference) = match parts.as_slice() {
-        ["", "compositions", _, r] => (Operation::Progress, Action::Status, *r),
-        ["", "read-counts", r] => (Operation::ReadCounts, Action::Status, *r),
-        ["", "progress", r] => (Operation::Progress, Action::Status, *r),
-        ["", "research-status", r] => (Operation::ResearchStatus, Action::Status, *r),
-        ["", "research-queue-status", r] => (Operation::ResearchQueueStatus, Action::Queue, *r),
+    let (operation, index, reference) = match parts.as_slice() {
+        ["", "compositions", _, r] => (Operation::Progress, None, *r),
+        ["", "read-counts", r] => (Operation::ReadCounts, None, *r),
+        ["", "progress", r] => (Operation::Progress, None, *r),
+        ["", "research-status", r] => (Operation::ResearchStatus, None, *r),
+        ["", "research-queue-status", r] => (Operation::ResearchQueueStatus, None, *r),
         ["", "research-window", r, i] if i.bytes().all(|b| b.is_ascii_digit()) => (
             Operation::ResearchWindow,
-            Action::Window(i.parse().map_err(|_| unknown)?),
+            Some(i.parse().map_err(|_| unknown)?),
             *r,
         ),
         _ => return Err(unknown),
@@ -307,7 +303,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         .find(|r| r.id == reference)
         .ok_or(unknown)?;
     let run = entry.id.as_str();
-    if !entry.supported().contains(&operation) {
+    if !entry.supports(operation) {
         return Err(unknown);
     }
     let (initial, actions) = grant(&server, entry, owner, operation).await?;
@@ -336,15 +332,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         binding.check_id(expected)?;
     }
     server.registry.check(run, &binding)?;
-    let binary = server.binary.as_deref();
-    let result = match operation {
-        Operation::Progress | Operation::ReadCounts => {
-            entry.read_counts(binary, &dir).await.and_then(|reading| {
-                composition::apply(recipe, reading, operation == Operation::ReadCounts)
-            })
-        }
-        _ => entry.query(binary, &dir, action).await,
-    };
+    let result = entry.execute(&dir, operation, index, recipe).await;
     let identity_result = binding.verify().await;
     // An upstream failure must not mask a revocation during the query.
     if initial != grant(&server, entry, owner, operation).await?.0 {
@@ -362,7 +350,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
             generation,
             run: run.to_owned(),
             status: plan,
-            provider: entry.provider,
+            provider: entry.provider.name,
         }),
     ))
 }
@@ -430,7 +418,6 @@ async fn main() -> std::io::Result<()> {
         reload: watcher.as_ref().map(|_| receive),
         runtime: workspace::Runtime::new(runs, recipes)?.into(),
         registry: Default::default(),
-        binary,
         access: env::var_os("NEXUS_ACCESS").map(PathBuf::from),
         owner: session("NEXUS_OWNER"),
         viewer: session("NEXUS_VIEWER"),

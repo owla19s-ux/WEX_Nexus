@@ -266,7 +266,6 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
         reload: None,
         runtime: Arc::new(Runtime::new(runs, catalog()).unwrap()),
         registry: Default::default(),
-        binary: None,
         access: None,
         owner: "owner".into(),
         viewer: "viewer".into(),
