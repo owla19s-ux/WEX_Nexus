@@ -181,6 +181,32 @@ class Runtime(unittest.TestCase):
         self.assertEqual(sp("a", "research-local-step", "layout", "128")["completed"], 4)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_queue_scope_and_consistency(self):
+        self.register()
+        binary = self.root / "stub"
+        plan = dict(id="layout", total=4, completed=2, failed=1, interrupted=1,
+                    submitted=4, finished=True)
+        queue = dict(id="demo", total=4, completed=2, failed=1, interrupted=1,
+                     finished=True, blocked=True, plans=[plan])
+        with api.service(self.root, binary) as address:
+            client = self.client(address)
+
+            def read(expected, **changes):
+                body = json.dumps(dict(queue, **changes))
+                binary.write_text("#!/bin/sh\necho '" + body + "'\n")
+                binary.chmod(0o700)
+                return self.query(client, "/research-queue-status/run-01", api.VIEWER, expected)
+
+            status = read(200)["status"]
+            self.assertTrue(status["blocked"])
+            self.assertTrue(status["finished"])
+            self.assertNotIn("submitted", status)
+            self.assertEqual(read(502, blocked=False), b"invalid_status")
+            self.assertEqual(read(502, finished=False), b"invalid_status")
+            self.assertEqual(read(502, plans=[plan, dict(plan, id="other")]), b"invalid_status")
+            self.assertEqual(read(409, plans=[dict(plan, id="other")]), b"verify_identity")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_late_response(self):
         self.register()
         access = self.root / "access.json"

@@ -126,6 +126,8 @@ pub async fn query(
             let p = &q.plans[0];
             p.validate(source)?;
             if q.id != "demo"
+                || q.finished != p.finished
+                || q.blocked != (p.failed > 0 || p.interrupted > 0)
                 || (q.total, q.completed, q.failed, q.interrupted)
                     != (p.total, p.completed, p.failed, p.interrupted)
             {

@@ -85,6 +85,7 @@ class LiveWorkspace(unittest.TestCase):
         for folder in ("a", "b"):
             sp(folder, "research-create", "layout", data=grid)
         sp("a", "research-local-step", "layout", "128")
+        sp("a", "research-queue-create", "demo", data=b'{"plans":["layout"],"budget":4}')
         before, _ = runtime.snapshot(self.root)
         with api.service(self.root, runtime.RUNTIME) as address, sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
@@ -96,6 +97,12 @@ class LiveWorkspace(unittest.TestCase):
                 expect(page.locator("article b")).to_have_text(["3 / 4", "0 / 4"])
                 expect(page.locator(".note").first).to_contain_text("WEX-SP")
                 first = page.locator("article").first
+                second = page.locator("article").last
+                first.locator(".queue button").click()
+                expect(first.locator(".queue p")).to_contain_text("未阻塞")
+                second.locator(".queue button").click()
+                expect(second.locator(".queue p")).to_contain_text("队列不可用")
+                expect(second.locator("b")).to_have_text("0 / 4")
                 first.locator("summary").click()
                 first.locator(".window button").click()
                 expect(first.locator(".result")).to_contain_text("本批已归档")
@@ -107,6 +114,7 @@ class LiveWorkspace(unittest.TestCase):
                 with page.expect_response("**/progress/run-01"):
                     page.locator("#refresh").click()
                 expect(page.locator("article b")).to_have_text(["3 / 4", "0 / 4"])
+                expect(first.locator(".queue p")).to_be_empty()
                 page.close()
             browser.close()
         after, _ = runtime.snapshot(self.root)

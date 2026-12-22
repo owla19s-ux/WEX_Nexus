@@ -48,3 +48,5 @@ summary { cursor:pointer; color:#146452; font-weight:600 }
 .window { margin:14px 0; align-items:end; font-size:14px }
 .window input { display:block; width:150px; padding:6px; margin-top:4px }
 .result { font-size:14px; overflow-wrap:anywhere }
+.queue { margin-top:16px }
+.queue p { font-size:14px; margin-top:8px; color:#42554b }
