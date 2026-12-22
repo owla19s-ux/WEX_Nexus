@@ -62,13 +62,27 @@ WEX-SP 模式下展开“查看局部批次”，输入从 0 开始的算例序�
 }
 ```
 
-删除条目即撤权。配置文件缺失或损坏时拒绝读取。替换来源或调整授权时递增对应 generation，并原子替换文件。服务在查询前后核对配置，拒绝跨代响应。未配置时仅有固定会话权限。文件标记与人工代次不能自动发现完整复制或未登记的替换。
+删除条目即撤权。配置文件缺失或损坏时拒绝读取。替换来源或调整授权时递增对应 generation，并原子替换文件。服务在查询前后核对配置，拒绝跨代响应。未配置时仅有固定会话权限。
 
 ### 关联计划与详情
 
 成功响应顶层的 generation 为字符串，未配置 NEXUS_ACCESS 时取值为 static。页面将计划的 generation 原样放入队列和窗口请求的 X-Nexus-Generation 头。其他客户端也可选用此头，请勿转换成浮点数。代次不匹配时服务在调用 SP 前返回 409，页面清空该卡片并提示刷新。撤权后请求仍返回 403。该头不能替代会话令牌。
 
-计划与详情独立读取，同一代次内的进度仍可能变化。替换来源时先撤销对应条目，核对新目录后用更高代次恢复授权。SP 调用前后均检查来源标记。静态模式无法识别保留相同标记的目录替换。
+计划与详情独立读取，同一代次内的进度仍可能变化。替换来源时先撤销对应条目，核对新目录后用更高代次恢复授权。SP 调用前后均检查来源标记。
+
+### 移动后接回原运行
+
+服务首次成功读取后为该运行保留目录句柄。相同代次再次查询时，目录缺失返回 503，原路径被完整副本替换返回 409。原目录恢复到原位置后可继续读取。不同运行独立核对。
+
+若原目录已迁移，先在 NEXUS_ACCESS 中移除对应授权，再由本机管理员核对新位置和标记。恢复条目时提高 generation，并把可选的 directory 设为该运行的数据目录绝对路径。例如将 run-01 的条目改为
+
+```json
+{"generation": 2, "owner": true, "viewer": true, "directory": "/data/experiments/moved-a"}
+```
+
+未指定 directory 时沿用 NEXUS_FIXTURES 下的 a 或 b。目录只由服务端配置，客户端继续使用原运行引用。路径变更未提高代次或回退到已成功读取的更低代次时会拒绝读取。
+
+句柄和已接受的最高代次只保存在当前服务进程。重启按本机配置重新登记，无法识别首次读取前的完整复制、同一目录内的文件替换或查询期间短暂调换后复原。仅使用受信任的本机目录。
 
 ## 复现 Linux 验收
 
@@ -117,7 +131,7 @@ cargo test --locked
 python tests/readonly.py -v
 $env:WEX_RUNTIME = (Resolve-Path "$SP/wex-server/target/debug/wex-runtime.exe").Path
 $env:WEX_GRID = (Resolve-Path "$SP/docs/research/grid.json").Path
-python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_real_runtime Runtime.test_retry_in_isolation
+python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_rebind_moved_plan Runtime.test_real_runtime Runtime.test_retry_in_isolation
 ```
 
 锁测试只在进程退出后的测试临时目录重置 .graph-transaction.lock，检查首次读取重新创建、已有内容保留、只读拒绝和恢复。业务文件单独比对。不要对实际任务目录做上述锁操作。Linux 的 Windows 目标 cargo check 不执行这些原生断言。

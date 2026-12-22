@@ -13,6 +13,7 @@
 - 8c55bc3 增加[原生 Windows 验收入口](../../README.md#windows-原生验收)，仅手动运行。当前 Linux 上 Nexus 的 `cargo check --locked --target x86_64-pc-windows-msvc --all-targets` 与 SP 同目标的 `cargo check --locked --target x86_64-pc-windows-msvc -p wex-runtime` 通过。未运行 Windows 进程或 Actions。
 - 1613d0b 网页按需观察单成员 demo 队列。校验归档、阻塞与成员一致，拒绝多成员或错配。Linux 复跑格式、Clippy、构建及 14 项测试通过（Rust 2、合成 HTTP 4、运行时 6、浏览器 2）。真实 SP 覆盖未阻塞、队列缺失、Linux 无事务锁文件；阻塞和矛盾结果使用替身。
 - 9c054a9 修复[计划与详情跨代混用](../../README.md#关联计划与详情)。真实 SP 浏览器测试先复现旧页面在换代后得到 200，再验证队列和窗口均返回 409、清空并可刷新恢复。替身覆盖执行中标记变化、撤权与进程失败同时发生。Linux 全量 16 项通过（Rust 2、合成 HTTP 4、运行时 7、浏览器 3），格式、Clippy、构建及 Windows MSVC 目标检查通过。仍需人工维护代次，同代次不保证进度快照一致。
+- 27d3da0 [目录身份与显式接回](../../README.md#移动后接回原运行)。曾复现相同标记的完整副本返回 200，当前进程首次成功读取后保留目录句柄，副本改为 409。真实 SP 覆盖迁移、提高代次接回、重启沿用新路径和业务文件不变。Linux 19 项通过（Rust 2、合成 HTTP 6、运行时 8、浏览器 3），格式、Clippy、构建和 Windows MSVC 目标检查通过。原生 Windows 手动工作流已加入迁移测试，尚未执行。句柄不跨重启，首次读取前仍依赖可信登记。
 - 下一步优先取得 Windows 原生锁验收结果。扩大队列范围前逐项核权。暂无通用组合编辑器或生产写接口。旧版实验不计入 Nexus 验收。
 
 ## 已明确的产品方向
