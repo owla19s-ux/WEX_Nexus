@@ -1,3 +1,4 @@
+mod identity;
 mod progress;
 mod sp;
 mod web;
@@ -15,6 +16,7 @@ use tokio::net::TcpListener;
 
 #[derive(Clone)]
 struct Server {
+    registry: std::sync::Arc<identity::Registry>,
     root: PathBuf,
     binary: Option<PathBuf>,
     access: Option<PathBuf>,
@@ -47,6 +49,7 @@ type Error = (StatusCode, &'static str);
 #[derive(Deserialize, PartialEq)]
 struct Grant {
     generation: u64,
+    directory: Option<PathBuf>,
     owner: bool,
     viewer: bool,
 }
@@ -112,7 +115,6 @@ async fn status(
         "run-02" => return Err((StatusCode::FORBIDDEN, "denied")),
         _ => return Err(unknown),
     };
-    let dir = server.root.join(directory);
     let owner = token == server.owner;
     let initial = grant(&server, run, owner).await?;
     // Keep u64 generations opaque to clients with floating-point JSON numbers.
@@ -125,6 +127,15 @@ async fn status(
             return Err((StatusCode::CONFLICT, "stale_response"));
         }
     }
+    let dir = match initial.as_ref().and_then(|g| g.directory.as_ref()) {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(_) => return Err((StatusCode::SERVICE_UNAVAILABLE, "access_unavailable")),
+        None => server.root.join(directory),
+    };
+    let binding =
+        identity::Directory::open(dir.clone(), initial.as_ref().map_or(0, |g| g.generation))
+            .await?;
+    server.registry.check(run, &binding)?;
     let result = if let Some(binary) = &server.binary {
         sp::query(binary, &dir, source, action).await
     } else {
@@ -133,11 +144,14 @@ async fn status(
         }
         read_fixture(&dir, source).await
     };
+    let identity_result = binding.verify().await;
     // An upstream failure must not mask a revocation during the query.
     if initial != grant(&server, run, owner).await? {
         return Err((StatusCode::CONFLICT, "stale_response"));
     }
+    identity_result?;
     let mut plan = result?;
+    server.registry.bind(run, binding)?;
     if parts[1] == "progress" {
         let p: Plan = serde_json::from_value(plan)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
@@ -202,6 +216,7 @@ async fn main() -> std::io::Result<()> {
         );
     }
     let server = Server {
+        registry: Default::default(),
         binary,
         access: env::var_os("NEXUS_ACCESS").map(PathBuf::from),
         root: env::var_os("NEXUS_FIXTURES")

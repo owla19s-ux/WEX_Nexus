@@ -118,6 +118,46 @@ class ReadOnly(unittest.TestCase):
             self.query(client, "/research-local-step/run-01", OWNER, 404)
             self.query(client, A, OWNER, 405, "POST")
 
+    def test_copy_requires_explicit_rebinding(self):
+        access = self.root / "access.json"
+        def register(generation, directory):
+            grant = dict(owner=True, viewer=True, generation=generation,
+                         directory=str(directory.resolve()))
+            access.write_text(json.dumps({"run-01": grant}))
+
+        original = self.root / "a"
+        register(1, original)
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            first = self.query(client, A, VIEWER)
+            moved = original.rename(self.root / "moved")
+            self.query(client, A, VIEWER, 503)
+            shutil.copytree(moved, original)
+            self.assertEqual(self.query(client, A, OWNER, 409), b"verify_identity")
+            register(1, moved)
+            self.query(client, A, VIEWER, 409)
+            register(2, moved)
+            rebound = self.query(client, A, VIEWER)
+            self.assertEqual(rebound["status"], first["status"])
+            self.assertEqual(rebound["generation"], "2")
+            register(1, original)
+            self.query(client, A, VIEWER, 409)
+            register(3, original)
+            self.query(client, A, VIEWER)
+
+    def test_static_copy_and_restore(self):
+        folder = self.root / "a"
+        with service(self.root) as address:
+            client = self.client(address)
+            first = self.query(client, A, OWNER)
+            saved = folder.rename(self.root / "original")
+            shutil.copytree(saved, folder)
+            self.query(client, A, VIEWER, 409)
+            self.query(client, B, OWNER)
+            folder.rename(self.root / "copy")
+            saved.rename(folder)
+            self.assertEqual(self.query(client, A, VIEWER), first)
+
     def test_missing_replaced_and_restored(self):
         folder = self.root / "a"
         saved = folder.rename(self.root / "saved")

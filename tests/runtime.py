@@ -2,6 +2,7 @@
 import hashlib
 import json
 import sqlite3
+import shutil
 import time
 from contextlib import closing
 import os
@@ -48,6 +49,32 @@ class Runtime(unittest.TestCase):
             return json.loads(result.stdout)
 
         return sp, grid
+
+    @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
+    def test_rebind_moved_plan(self):
+        sp, grid = self.prepare()
+        sp("a", "research-create", "layout", data=grid)
+        original = self.root / "a"
+        access = self.root / "access.json"
+        grant = dict(owner=True, viewer=True, generation=1)
+        access.write_text(json.dumps({"run-01": grant}))
+        with api.service(self.root, RUNTIME, access) as address:
+            client = self.client(address)
+            first = self.query(client, api.A, api.VIEWER)
+            moved = original.rename(self.root / "moved plan")
+            shutil.copytree(moved, original)
+            self.assertEqual(self.query(client, api.A, api.VIEWER, 409), b"verify_identity")
+            grant.update(directory=str(moved.resolve()), generation=2)
+            access.write_text(json.dumps({"run-01": grant}))
+            rebound = self.query(client, api.A, api.VIEWER)
+            self.assertEqual(first["status"], rebound["status"])
+            self.assertEqual(rebound["generation"], "2")
+        # Leave the original path unavailable to prove the configured path is used.
+        original.rename(self.root / "copy")
+        before, _ = snapshot(self.root)
+        with api.service(self.root, RUNTIME, access) as address:
+            self.assertEqual(self.query(self.client(address), api.A, api.VIEWER), rebound)
+        self.assertEqual(snapshot(self.root)[0], before)
 
     @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
     def test_transaction_lock(self):

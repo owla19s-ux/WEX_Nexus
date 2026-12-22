@@ -1,0 +1,82 @@
+//! Hold the first successfully observed directory open for each registered run.
+//! A path and a copied marker alone cannot distinguish a replacement directory.
+use crate::Error;
+use axum::http::StatusCode;
+use same_file::Handle;
+use std::{collections::HashMap, path::PathBuf, sync::Mutex};
+
+const MISMATCH: Error = (StatusCode::CONFLICT, "verify_identity");
+const UNAVAILABLE: Error = (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable");
+
+pub struct Directory {
+    path: PathBuf,
+    generation: u64,
+    handle: Handle,
+}
+
+impl Directory {
+    pub async fn open(path: PathBuf, generation: u64) -> Result<Self, Error> {
+        tokio::task::spawn_blocking(move || {
+            // Avoid opening a named pipe in place of an unavailable directory.
+            if !std::fs::metadata(&path).map_err(|_| UNAVAILABLE)?.is_dir() {
+                return Err(UNAVAILABLE);
+            }
+            let handle = Handle::from_path(&path).map_err(|_| UNAVAILABLE)?;
+            if !handle
+                .as_file()
+                .metadata()
+                .map_err(|_| UNAVAILABLE)?
+                .is_dir()
+            {
+                return Err(UNAVAILABLE);
+            }
+            Ok(Self {
+                path,
+                generation,
+                handle,
+            })
+        })
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    }
+
+    pub async fn verify(&self) -> Result<(), Error> {
+        let current = Self::open(self.path.clone(), self.generation).await?;
+        if current.handle != self.handle {
+            return Err(MISMATCH);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Registry(Mutex<HashMap<&'static str, Directory>>);
+
+impl Registry {
+    pub fn check(&self, run: &'static str, candidate: &Directory) -> Result<(), Error> {
+        let entries = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        Self::compare(entries.get(run), candidate)
+    }
+
+    pub fn bind(&self, run: &'static str, candidate: Directory) -> Result<(), Error> {
+        let mut entries = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        Self::compare(entries.get(run), &candidate)?;
+        entries.insert(run, candidate);
+        Ok(())
+    }
+
+    // Check again at commit so concurrent first reads cannot bind two directories.
+    fn compare(known: Option<&Directory>, candidate: &Directory) -> Result<(), Error> {
+        if let Some(known) = known {
+            if candidate.generation < known.generation {
+                return Err((StatusCode::CONFLICT, "stale_response"));
+            }
+            if candidate.generation == known.generation
+                && (candidate.path != known.path || candidate.handle != known.handle)
+            {
+                return Err(MISMATCH);
+            }
+        }
+        Ok(())
+    }
+}
