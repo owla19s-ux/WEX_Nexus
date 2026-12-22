@@ -43,3 +43,8 @@ footer { margin-top:22px; border-top:1px solid #e1e6df; padding-top:14px }
  .label { margin-top:28px }
  input { width:100% }
 }
+details { margin-top:18px }
+summary { cursor:pointer; color:#146452; font-weight:600 }
+.window { margin:14px 0; align-items:end; font-size:14px }
+.window input { display:block; width:150px; padding:6px; margin-top:4px }
+.result { font-size:14px; overflow-wrap:anywhere }

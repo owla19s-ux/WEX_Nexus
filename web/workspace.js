@@ -8,6 +8,11 @@ const cards = ["run-01", "run-02"].map(run => {
   find("h2").textContent = run;
   const card = {run, find};
   find("button").onclick = () => read(card);
+  find(".window").onsubmit = event => {
+    event.preventDefault();
+    readWindow(card);
+  };
+  find(".window input").oninput = () => clearWindow(card);
   $("section").append(element);
   return card;
 });
@@ -17,6 +22,9 @@ function reset(card, message, error = false) {
   card.request?.abort();
   card.request = null;
   const {find} = card;
+  clearWindow(card);
+  find("details").open = false;
+  find("details").hidden = true;
   find(".details").hidden = true;
   for (const selector of ["b", ".archive", "svg", "dl", "footer"]) {
     find(selector).replaceChildren();
@@ -60,7 +68,51 @@ function render({find}, status, provider) {
     find("dl").append(dt, dd);
   });
   find("footer").textContent = "读取于 " + new Date(read_at_ms).toLocaleString("zh-CN");
+  find("details").hidden = provider !== "wex-sp" || !summary.total;
+  find(".window input").max = summary.total - 1;
+  find(".window input").value = "0";
   find(".details").hidden = false;
+}
+
+function clearWindow(card) {
+  card.windowRequest?.abort();
+  card.windowRequest = null;
+  card.find(".result").textContent = "";
+}
+
+async function readWindow(card) {
+  const {find, run} = card;
+  if (!token || find("details").hidden) return;
+  clearWindow(card);
+  const index = find(".window input").valueAsNumber;
+  if (!Number.isSafeInteger(index) || index < 0) return;
+  const controller = new AbortController();
+  card.windowRequest = controller;
+  const timer = setTimeout(() => controller.abort(), 8000);
+  const result = find(".result");
+  result.textContent = "正在读取批次…";
+  try {
+    const response = await fetch("/research-window/" + run + "/" + index, {
+      headers: {Authorization: "Bearer " + token},
+      signal: controller.signal, cache: "no-store", redirect: "error"
+    });
+    if (card.windowRequest !== controller) return;
+    if (response.status === 401) return disconnect("会话无效，请重新输入令牌。");
+    if (response.status === 403) return reset(card, "无权查看此运行", true);
+    if (!response.ok) return reset(card, "批次不可用，请刷新计划", true);
+    const data = await response.json();
+    if (card.windowRequest !== controller) return;
+    const {batch, batch_id, start, count} = data.status;
+    if (data.run !== run || index < start || index >= start + count) {
+      return reset(card, "批次范围不符", true);
+    }
+    const state = batch ? (batch.finished ? "本批已归档" : "本批尚未归档") : "本批尚未提交";
+    result.textContent = batch_id + " · 序号 " + start + "–" + (start + count - 1) + " · " + state;
+  } catch {
+    if (card.windowRequest === controller) reset(card, "批次读取失败，请刷新计划", true);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function read(card) {

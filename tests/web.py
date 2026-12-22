@@ -53,7 +53,7 @@ class Workspace(unittest.TestCase):
                 expect(second.locator("b")).to_be_empty()
                 expect(first.locator("b")).to_have_text("3 / 4")
                 saved.rename(root / "b")
-                second.locator("button").click()
+                second.locator(".row button").click()
                 expect(second.locator("b")).to_have_text("2 / 4")
 
                 access.write_text(json.dumps({"run-01": grant}))
@@ -92,9 +92,18 @@ class LiveWorkspace(unittest.TestCase):
                 page = browser.new_page()
                 page.goto("http://" + address)
                 page.locator("#token").fill(api.OWNER)
-                page.locator("form button").click()
+                page.locator("main > form button").click()
                 expect(page.locator("article b")).to_have_text(["3 / 4", "0 / 4"])
                 expect(page.locator(".note").first).to_contain_text("WEX-SP")
+                first = page.locator("article").first
+                first.locator("summary").click()
+                first.locator(".window button").click()
+                expect(first.locator(".result")).to_contain_text("本批已归档")
+                first.locator(".window input").fill("3")
+                expect(first.locator(".result")).to_be_empty()
+                first.locator(".window button").click()
+                expect(first.locator(".result")).to_contain_text("本批尚未提交")
+                expect(first.locator(".archive")).to_have_text("尚未归档完")
                 with page.expect_response("**/progress/run-01"):
                     page.locator("#refresh").click()
                 expect(page.locator("article b")).to_have_text(["3 / 4", "0 / 4"])
