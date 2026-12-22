@@ -80,6 +80,42 @@ class LiveWorkspace(unittest.TestCase):
     register = runtime.Runtime.register
     prepare = runtime.Runtime.prepare
 
+    def test_generation_change_between_queries(self):
+        sp, grid = self.prepare()
+        sp("a", "research-create", "layout", data=grid)
+        sp("a", "research-queue-create", "demo", data=b'{"plans":["layout"],"budget":4}')
+        access = self.root / "access.json"
+
+        def rotate(generation):
+            grant = dict(generation=generation, owner=True, viewer=True)
+            access.write_text(json.dumps({"run-01": grant}))
+
+        generation = 2**53
+        rotate(generation)
+        with api.service(self.root, runtime.RUNTIME, access) as address, sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            page = browser.new_page()
+            page.goto("http://" + address)
+            page.locator("#token").fill(api.VIEWER)
+            page.locator("main > form button").click()
+            card = page.locator("article").first
+            for detail in ["queue", "window"]:
+                expect(card.locator("b")).to_have_text("0 / 4")
+                generation += 1
+                rotate(generation)
+                if detail == "window":
+                    card.locator("summary").click()
+                with page.expect_response(lambda r: "/research-" in r.url) as pending:
+                    card.locator("." + detail + " button").click()
+                self.assertEqual(pending.value.status, 409)
+                expect(card.locator("b")).to_be_empty()
+                expect(card.locator(".note")).to_contain_text("已变化")
+                card.locator(".row button").click()
+            expect(card.locator("b")).to_have_text("0 / 4")
+            card.locator(".queue button").click()
+            expect(card.locator(".queue p")).to_contain_text("未阻塞")
+            browser.close()
+
     def test_sp_reconnect(self):
         sp, grid = self.prepare()
         for folder in ("a", "b"):

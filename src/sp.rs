@@ -88,21 +88,28 @@ async fn execute(binary: &Path, dir: &Path, action: &Action) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-pub async fn query(
-    binary: &Path,
-    dir: &Path,
-    source: &str,
-    action: Action,
-) -> Result<Value, Error> {
+async fn verify_source(dir: &Path, source: &str) -> Result<(), Error> {
     let marker = tokio::fs::read_to_string(dir.join(".nexus-source"))
         .await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable"))?;
     if marker.trim() != source {
         return Err((StatusCode::CONFLICT, "verify_identity"));
     }
-    let bytes = timeout(Duration::from_secs(5), execute(binary, dir, &action))
+    Ok(())
+}
+
+pub async fn query(
+    binary: &Path,
+    dir: &Path,
+    source: &str,
+    action: Action,
+) -> Result<Value, Error> {
+    verify_source(dir, source).await?;
+    let result = timeout(Duration::from_secs(5), execute(binary, dir, &action))
         .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "runtime_timeout"))??;
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "runtime_timeout"));
+    verify_source(dir, source).await?;
+    let bytes = result??;
     let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     match action {
         Action::Status => {

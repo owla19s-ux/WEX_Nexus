@@ -36,6 +36,7 @@ struct Plan {
 
 #[derive(Serialize)]
 struct Observation {
+    generation: String,
     provider: &'static str,
     run: &'static str,
     status: Value,
@@ -63,6 +64,16 @@ async fn grant(server: &Server, run: &str, owner: bool) -> Result<Option<Grant>,
         .filter(|g| if owner { g.owner } else { g.viewer })
         .ok_or((StatusCode::FORBIDDEN, "denied"))?;
     Ok(Some(allowed))
+}
+
+async fn read_fixture(dir: &std::path::Path, source: &str) -> Result<Value, Error> {
+    let bytes = tokio::fs::read(dir.join("layout.json"))
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable"))?;
+    let invalid = (StatusCode::BAD_GATEWAY, "invalid_status");
+    let p: Plan = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+    p.validate(source)?;
+    serde_json::to_value(p).map_err(|_| invalid)
 }
 
 async fn status(
@@ -104,20 +115,29 @@ async fn status(
     let dir = server.root.join(directory);
     let owner = token == server.owner;
     let initial = grant(&server, run, owner).await?;
-    let mut plan = if let Some(binary) = &server.binary {
-        sp::query(binary, &dir, source, action).await?
+    // Keep u64 generations opaque to clients with floating-point JSON numbers.
+    let generation = initial
+        .as_ref()
+        .map_or_else(|| "static".to_owned(), |g| g.generation.to_string());
+    let mut expected = headers.get_all("x-nexus-generation").iter();
+    if let Some(value) = expected.next() {
+        if expected.next().is_some() || value.as_bytes() != generation.as_bytes() {
+            return Err((StatusCode::CONFLICT, "stale_response"));
+        }
+    }
+    let result = if let Some(binary) = &server.binary {
+        sp::query(binary, &dir, source, action).await
     } else {
         if !matches!(action, Action::Status) {
             return Err(unknown);
         }
-        let bytes = tokio::fs::read(dir.join("layout.json"))
-            .await
-            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable"))?;
-        let invalid = (StatusCode::BAD_GATEWAY, "invalid_status");
-        let p: Plan = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-        p.validate(source)?;
-        serde_json::to_value(p).map_err(|_| invalid)?
+        read_fixture(&dir, source).await
     };
+    // An upstream failure must not mask a revocation during the query.
+    if initial != grant(&server, run, owner).await? {
+        return Err((StatusCode::CONFLICT, "stale_response"));
+    }
+    let mut plan = result?;
     if parts[1] == "progress" {
         let p: Plan = serde_json::from_value(plan)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
@@ -136,12 +156,10 @@ async fn status(
             .as_millis();
         plan = serde_json::json!({"source":p.source,"read_at_ms":read_at,"finished":p.finished,"summary":summary});
     }
-    if initial != grant(&server, run, owner).await? {
-        return Err((StatusCode::CONFLICT, "stale_response"));
-    }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Observation {
+            generation,
             run,
             status: plan,
             provider: if server.binary.is_some() {

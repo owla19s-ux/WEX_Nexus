@@ -242,6 +242,32 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.query(client, path, api.VIEWER, 503)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_source_and_access_changes_during_query(self):
+        self.register()
+        access = self.root / "access.json"
+        marker = self.root / "a/.nexus-source"
+        grant = dict(owner=True, viewer=True, generation=1)
+        access.write_text(json.dumps({"run-01": grant}))
+        binary = self.root / "stub"
+        binary.write_text("""#!/bin/sh
+echo beta > "$1/.nexus-source"
+echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+""")
+        binary.chmod(0o700)
+        with api.service(self.root, binary, access) as address:
+            client = self.client(address)
+            headers = {"Authorization": "Bearer " + api.VIEWER, "X-Nexus-Generation": "0"}
+            client.request("GET", api.A, headers=headers)
+            response = client.getresponse()
+            self.assertEqual(response.status, 409)
+            self.assertEqual(response.read(), b"stale_response")
+            self.assertEqual(marker.read_text(), "alpha")
+            self.assertEqual(self.query(client, api.A, api.VIEWER, 409), b"verify_identity")
+            marker.write_text("alpha")
+            binary.write_text('#!/bin/sh\necho "{}" > "$1/../access.json"\nexit 7\n')
+            self.assertEqual(self.query(client, api.A, api.VIEWER, 403), b"denied")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_process_errors(self):
         self.register()
         binary = self.root / "stub"

@@ -22,6 +22,7 @@ let token = "";
 function reset(card, message, error = false) {
   card.request?.abort();
   card.request = null;
+  card.generation = null;
   const {find} = card;
   clearWindow(card);
   card.queue?.abort();
@@ -115,12 +116,13 @@ async function readDetail(card, kind) {
   result.textContent = "正在读取…";
   try {
     const response = await fetch(path, {
-      headers: {Authorization: "Bearer " + token},
+      headers: {Authorization: "Bearer " + token, "X-Nexus-Generation": card.generation},
       signal: controller.signal, cache: "no-store", redirect: "error"
     });
     if (card[kind] !== controller) return;
     if (response.status === 401) return disconnect("会话无效，请重新输入令牌。");
     if (response.status === 403) return reset(card, "无权查看此运行", true);
+    if (response.status === 409) return reset(card, "来源或授权已变化，请刷新计划", true);
     if (response.status === 502) {
       result.textContent = queue ? "队列不可用，请检查 demo 配置。" : "批次不可用，请刷新计划。";
       return;
@@ -128,6 +130,7 @@ async function readDetail(card, kind) {
     if (!response.ok) return reset(card, "读取失败，请刷新计划", true);
     const data = await response.json();
     if (card[kind] !== controller) return;
+    if (data.generation !== card.generation) return reset(card, "来源或授权已变化，请刷新计划", true);
     if (data.run !== run) return reset(card, "运行引用不符", true);
     result.textContent = queue ? queueText(data.status) : windowText(data.status, index);
   } catch {
@@ -158,6 +161,7 @@ async function read(card) {
     const data = await response.json();
     if (card.request !== controller) return;
     if (data.run !== card.run) return reset(card, "运行引用不符", true);
+    card.generation = data.generation;
     render(card, data.status, data.provider);
   } catch {
     if (card.request === controller) reset(card, "读取失败，请检查连接和数据后刷新", true);
