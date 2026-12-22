@@ -2,7 +2,12 @@
 const $ = selector => document.querySelector(selector);
 const form = $("form");
 const input = $("#token");
-const cards = ["run-01", "run-02"].map(run => {
+let cards = [];
+let discovery = null;
+let selection = null;
+let actions = [];
+
+function createCard(run) {
   const element = $("template").content.firstElementChild.cloneNode(true);
   const find = selector => element.querySelector(selector);
   find("h2").textContent = run;
@@ -16,7 +21,7 @@ const cards = ["run-01", "run-02"].map(run => {
   find(".queue button").onclick = () => readDetail(card, "queue");
   $("section").append(element);
   return card;
-});
+}
 let token = "";
 
 function reset(card, message, error = false) {
@@ -46,7 +51,10 @@ function disconnect(message) {
   form.hidden = false;
   $("#actions").hidden = true;
   $("#message").textContent = message;
-  cards.forEach(card => reset(card, "等待连接"));
+  discovery?.abort();
+  discovery = null;
+  selection = null;
+  clearCards();
 }
 
 function render({find}, status, provider) {
@@ -74,8 +82,8 @@ function render({find}, status, provider) {
     find("dl").append(dt, dd);
   });
   find("footer").textContent = "读取于 " + new Date(read_at_ms).toLocaleString("zh-CN");
-  find(".queue").hidden = provider !== "wex-sp";
-  find("details").hidden = provider !== "wex-sp" || !summary.total;
+  find(".queue").hidden = !actions.includes("research-queue-status");
+  find("details").hidden = !actions.includes("research-window") || !summary.total;
   find(".window input").max = summary.total - 1;
   find(".window input").value = "0";
   find(".details").hidden = false;
@@ -106,8 +114,13 @@ async function reportFailure(card, key, controller, response) {
   if (response.status === 401) return disconnect("会话无效，请重新输入令牌。");
   const code = await response.text();
   if (card[key] !== controller) return;
+  if (response.status === 403) {
+    reset(card, "无权查看此运行", true);
+    $("#save").disabled = true;
+    $("#message").textContent = "权限已变化，刷新全部后可重新选择运行。";
+    return;
+  }
   const messages = new Map([
-    ["denied", "无权查看此运行"],
     ["verify_identity", "来源身份不符，请在本机核对登记目录。"],
     ["stale_response", "来源或授权已变化，请刷新计划。"],
     ["access_unavailable", "授权配置不可用，请检查本机配置。"],
@@ -185,14 +198,103 @@ async function read(card) {
   }
 }
 
-function refresh() { cards.forEach(read); }
+function clearCards() {
+  cards.forEach(card => reset(card, ""));
+  cards = [];
+  $("section").replaceChildren();
+  $("#save").disabled = true;
+  $("#choose").replaceChildren();
+  $("#choose").hidden = true;
+}
+
+async function refresh() {
+  discovery?.abort();
+  clearCards();
+  const controller = new AbortController();
+  discovery = controller;
+  const timer = setTimeout(() => controller.abort(), 8000);
+  $("#message").textContent = "正在核对可见运行…";
+  try {
+    const response = await fetch("/capabilities", {
+      headers: {Authorization: "Bearer " + token},
+      signal: controller.signal, cache: "no-store", redirect: "error"
+    });
+    if (controller !== discovery) return;
+    if (response.status === 401) return disconnect("会话无效，请重新输入令牌。");
+    if (!response.ok) throw Error("discovery");
+    const catalog = await response.json();
+    if (controller !== discovery) return;
+    actions = catalog.actions;
+    if (!actions.includes("progress")) throw Error("progress");
+    const runs = catalog.runs;
+    const visible = selection === null ? runs : selection.filter(run => runs.includes(run));
+    const chooser = $("#choose");
+    chooser.hidden = runs.length === 0;
+    for (const run of runs) {
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = run;
+      box.checked = visible.includes(run);
+      box.onchange = () => {
+        selection = Array.from(chooser.querySelectorAll("input:checked"), item => item.value);
+        refresh();
+      };
+      label.append(box, run);
+      chooser.append(label);
+    }
+    cards = visible.map(createCard);
+    $("#save").disabled = !cards.length;
+    $("#message").textContent = !runs.length ? "当前没有获准查看的运行。" :
+      selection && selection.length !== visible.length ? "部分运行不可用或未获授权，仅显示获准的运行。" :
+      !cards.length ? "请选择要查看的运行。" : "手动刷新 · 各来源独立读取";
+    cards.forEach(read);
+  } catch {
+    if (controller === discovery) {
+      clearCards();
+      $("#message").textContent = "无法读取授权列表，请检查连接和本机配置后刷新。";
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+$("#save").onclick = () => {
+  const view = {format: "wex-progress-v1", runs: cards.map(card => card.run)};
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(view)], {type: "application/json"}));
+  link.download = "wex-progress.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+
+$("#load").onclick = () => $("#file").click();
+$("#file").onchange = async event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file || !token) return;
+  const session = discovery;
+  try {
+    if (file.size > 4096) throw Error("size");
+    const view = JSON.parse(await file.text());
+    if (discovery !== session) return;
+    if (view.format !== "wex-progress-v1" || Object.keys(view).length !== 2 ||
+        !Array.isArray(view.runs) || !view.runs.length ||
+        view.runs.some(run => typeof run !== "string" || !/^run-[0-9]+$/.test(run)) ||
+        new Set(view.runs).size !== view.runs.length) throw Error("format");
+    selection = view.runs;
+    refresh();
+  } catch {
+    if (discovery === session) $("#message").textContent = "无法载入对照文件，请检查格式。";
+  }
+};
+$("#all").onclick = () => { selection = null; refresh(); };
 form.onsubmit = event => {
   event.preventDefault();
   token = input.value;
   input.value = "";
   form.hidden = true;
   $("#actions").hidden = false;
-  $("#message").textContent = "手动刷新 · 各来源独立读取";
   refresh();
 };
 $("#refresh").onclick = refresh;

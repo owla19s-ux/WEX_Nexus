@@ -65,6 +65,29 @@ class ReadOnly(unittest.TestCase):
         self.assertNotIn(str(self.root).encode(), body)
         return body
 
+    def test_capability_scope_and_revocation(self):
+        path = "/capabilities"
+        access = self.root / "access.json"
+        both = dict(generation=1, owner=True, viewer=True)
+        access.write_text(json.dumps({"run-01": both, "run-02": both}))
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            self.query(client, path, None, 401)
+            self.query(client, path + "?run=run-02", OWNER, 400)
+            self.query(client, path, OWNER, 405, "POST")
+            viewer = self.query(client, path, VIEWER)
+            self.assertEqual(viewer, {"runs": ["run-01"], "actions": ["progress", "research-status"]})
+            self.assertEqual(self.query(client, path, OWNER)["runs"], ["run-01", "run-02"])
+            access.write_text("{}")
+            self.assertEqual(self.query(client, path, OWNER)["runs"], [])
+            self.query(client, A, VIEWER, 403)
+            access.write_text("broken")
+            self.query(client, path, VIEWER, 503)
+        with service(self.root, self.root / "missing-runtime") as address:
+            catalog = self.query(self.client(address), path, VIEWER)
+            self.assertEqual(catalog["actions"], ["progress", "research-status",
+                                                  "research-window", "research-queue-status"])
+
     def test_clients_and_restart(self):
         def snapshot():
             return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}

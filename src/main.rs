@@ -62,19 +62,56 @@ fn explicit_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>,
     String::deserialize(d).map(Some)
 }
 
-async fn grant(server: &Server, run: &str, owner: bool) -> Result<Option<Grant>, Error> {
+struct Run {
+    id: &'static str,
+    folder: &'static str,
+    source: &'static str,
+    owner_only: bool,
+}
+
+const RUNS: [Run; 2] = [
+    Run {
+        id: "run-01",
+        folder: "a",
+        source: "alpha",
+        owner_only: false,
+    },
+    Run {
+        id: "run-02",
+        folder: "b",
+        source: "beta",
+        owner_only: true,
+    },
+];
+
+type Grants = std::collections::HashMap<String, Grant>;
+
+async fn grants(server: &Server) -> Result<Option<Grants>, Error> {
     let Some(path) = &server.access else {
         return Ok(None);
     };
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "access_unavailable");
     let bytes = tokio::fs::read(path).await.map_err(|_| unavailable)?;
-    let mut grants: std::collections::HashMap<String, Grant> =
-        serde_json::from_slice(&bytes).map_err(|_| unavailable)?;
-    let allowed = grants
-        .remove(run)
-        .filter(|g| if owner { g.owner } else { g.viewer })
-        .ok_or((StatusCode::FORBIDDEN, "denied"))?;
-    Ok(Some(allowed))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| unavailable)
+}
+
+fn allowed(run: &Run, owner: bool, policy: Option<&Grants>) -> bool {
+    (owner || !run.owner_only)
+        && policy.is_none_or(|rules| {
+            rules
+                .get(run.id)
+                .is_some_and(|g| if owner { g.owner } else { g.viewer })
+        })
+}
+
+async fn grant(server: &Server, run: &Run, owner: bool) -> Result<Option<Grant>, Error> {
+    let policy = grants(server).await?;
+    if !allowed(run, owner, policy.as_ref()) {
+        return Err((StatusCode::FORBIDDEN, "denied"));
+    }
+    Ok(policy.and_then(|mut rules| rules.remove(run.id)))
 }
 
 async fn read_fixture(dir: &std::path::Path, source: &str) -> Result<Value, Error> {
@@ -87,11 +124,7 @@ async fn read_fixture(dir: &std::path::Path, source: &str) -> Result<Value, Erro
     serde_json::to_value(p).map_err(|_| invalid)
 }
 
-async fn status(
-    State(server): State<Server>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Result<([(header::HeaderName, &'static str); 1], Json<Observation>), Error> {
+fn authenticate(server: &Server, headers: &HeaderMap, uri: &Uri) -> Result<bool, Error> {
     let unauthorized = (StatusCode::UNAUTHORIZED, "invalid_session");
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
     let token = auth
@@ -105,6 +138,31 @@ async fn status(
     if uri.query().is_some() {
         return Err((StatusCode::BAD_REQUEST, "unexpected_query"));
     }
+    Ok(token == server.owner)
+}
+
+type Reply<T> = Result<([(header::HeaderName, &'static str); 1], Json<T>), Error>;
+
+async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
+    let owner = authenticate(&server, &headers, &uri)?;
+    let policy = grants(&server).await?;
+    let runs: Vec<_> = RUNS
+        .iter()
+        .filter(|r| allowed(r, owner, policy.as_ref()))
+        .map(|r| r.id)
+        .collect();
+    let mut actions = vec!["progress", "research-status"];
+    if server.binary.is_some() {
+        actions.extend(["research-window", "research-queue-status"]);
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"runs":runs,"actions":actions})),
+    ))
+}
+
+async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Observation> {
+    let owner = authenticate(&server, &headers, &uri)?;
     // Static registry. No request text is joined onto a filesystem path.
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
@@ -117,14 +175,9 @@ async fn status(
         }
         _ => return Err(unknown),
     };
-    let (run, directory, source) = match reference {
-        "run-01" => ("run-01", "a", "alpha"),
-        "run-02" if token == server.owner => ("run-02", "b", "beta"),
-        "run-02" => return Err((StatusCode::FORBIDDEN, "denied")),
-        _ => return Err(unknown),
-    };
-    let owner = token == server.owner;
-    let initial = grant(&server, run, owner).await?;
+    let entry = RUNS.iter().find(|r| r.id == reference).ok_or(unknown)?;
+    let (run, directory, source) = (entry.id, entry.folder, entry.source);
+    let initial = grant(&server, entry, owner).await?;
     // Keep u64 generations opaque to clients with floating-point JSON numbers.
     let generation = initial
         .as_ref()
@@ -157,7 +210,7 @@ async fn status(
     };
     let identity_result = binding.verify().await;
     // An upstream failure must not mask a revocation during the query.
-    if initial != grant(&server, run, owner).await? {
+    if initial != grant(&server, entry, owner).await? {
         return Err((StatusCode::CONFLICT, "stale_response"));
     }
     identity_result?;
@@ -255,6 +308,7 @@ async fn main() -> std::io::Result<()> {
     };
     assert!(server.owner != server.viewer, "sessions must differ");
     let app = Router::new()
+        .route("/capabilities", get(capabilities))
         .route("/progress/{run}", get(status))
         .route("/research-status/{run}", get(status))
         .route("/research-queue-status/{run}", get(status))

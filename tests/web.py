@@ -12,6 +12,53 @@ import runtime
 
 
 class Workspace(unittest.TestCase):
+    def test_portable_view(self):
+        with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:
+            root = Path(folder)
+            access = root / "access.json"
+            grant = dict(generation=1, owner=True, viewer=True)
+            both = json.dumps({"run-01": grant, "run-02": grant})
+            access.write_text(both)
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            with api.service(Path("fixtures"), access=access) as address:
+                page = browser.new_page()
+                page.goto("http://" + address)
+                page.locator("#token").fill(api.OWNER)
+                page.locator("#token").press("Enter")
+                expect(page.locator("article b")).to_have_text(["3 / 4", "2 / 4"])
+                with page.expect_download() as download:
+                    page.locator("#save").click()
+                view = root / "view.json"
+                download.value.save_as(view)
+                self.assertEqual(json.loads(view.read_text()),
+                                 {"format": "wex-progress-v1", "runs": ["run-01", "run-02"]})
+                page.locator("#choose input").first.uncheck()
+                expect(page.locator("h2")).to_have_text(["run-02"])
+                page.locator("#file").set_input_files(view)
+                expect(page.locator("h2")).to_have_text(["run-01", "run-02"])
+                page.locator("#leave").click()
+                requests = []
+                page.on("request", lambda request: requests.append(request.url))
+                page.locator("#token").fill(api.VIEWER)
+                page.locator("#token").press("Enter")
+                expect(page.locator("article b")).to_have_text("3 / 4")
+                page.locator("#file").set_input_files(view)
+                expect(page.locator("#message")).to_contain_text("未获授权")
+                expect(page.locator("h2")).to_have_text("run-01")
+                self.assertFalse(any("run-02" in url for url in requests))
+                view.write_text('{"format":"wex-progress-v1","runs":["../../other"]}')
+                page.locator("#file").set_input_files(view)
+                expect(page.locator("#message")).to_contain_text("检查格式")
+                expect(page.locator("h2")).to_have_text("run-01")
+                access.write_text("{}")
+                page.locator("#refresh").click()
+                expect(page.locator("#message")).to_contain_text("没有获准")
+                expect(page.locator("article")).to_have_count(0)
+                access.write_text(both)
+                page.locator("#refresh").click()
+                expect(page.locator("article b")).to_have_text("3 / 4")
+            browser.close()
+
     def test_compare(self):
         with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:
             root = shutil.copytree("fixtures", Path(folder) / "fixtures")
@@ -25,7 +72,8 @@ class Workspace(unittest.TestCase):
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 response = page.goto("http://" + address)
                 self.assertIn("frame-ancestors 'none'", response.headers["content-security-policy"])
-                first, second = page.locator("article").all()
+                expect(page.locator("article")).to_have_count(0)
+                first, second = page.locator("article").first, page.locator("article").nth(1)
                 token = page.locator("#token")
 
                 def login(value):
@@ -63,19 +111,23 @@ class Workspace(unittest.TestCase):
                 expect(second.locator("b")).to_have_text("2 / 4")
 
                 access.write_text(json.dumps({"run-01": grant}))
-                page.locator("#refresh").click()
+                second.locator(".row button").click()
                 expect(second).to_contain_text("无权")
                 expect(second.locator("dl")).to_be_empty()
+                expect(page.locator("#save")).to_be_disabled()
+                page.locator("#refresh").click()
+                expect(page.locator("article")).to_have_count(1)
+                expect(page.locator("h2")).to_have_text("run-01")
                 page.locator("#leave").click()
-                expect(first.locator("dl")).to_be_empty()
+                expect(page.locator("article")).to_have_count(0)
                 expect(token).to_have_value("")
                 access.write_text(json.dumps({"run-01": grant, "run-02": grant}))
                 login(api.VIEWER)
                 expect(first.locator("b")).to_have_text("3 / 4")
-                expect(second).to_contain_text("无权")
+                expect(page.locator("article")).to_have_count(1)
                 page.reload()
                 expect(token).to_have_value("")
-                expect(first).to_contain_text("等待连接")
+                expect(page.locator("article")).to_have_count(0)
                 self.assertEqual(errors, [])
             browser.close()
 
@@ -85,6 +137,41 @@ class LiveWorkspace(unittest.TestCase):
     setUp = api.ReadOnly.setUp
     register = runtime.Runtime.register
     prepare = runtime.Runtime.prepare
+
+    def test_reuse_fixture_selection_with_live_sp(self):
+        view = self.root / "selection.json"
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            with api.service(self.root) as address:
+                page = browser.new_page()
+                page.goto("http://" + address)
+                page.locator("#token").fill(api.OWNER)
+                page.locator("#token").press("Enter")
+                expect(page.locator("article b")).to_have_text(["3 / 4", "2 / 4"])
+                page.locator("#choose input").first.uncheck()
+                expect(page.locator("article b")).to_have_text(["2 / 4"])
+                with page.expect_download() as download:
+                    page.locator("#save").click()
+                download.value.save_as(view)
+                page.close()
+            sp, grid = self.prepare()
+            for folder in ("a", "b"):
+                sp(folder, "research-create", "layout", data=grid)
+            before, _ = runtime.snapshot(self.root)
+            with api.service(self.root, runtime.RUNTIME) as address:
+                page = browser.new_page()
+                page.goto("http://" + address)
+                page.locator("#token").fill(api.OWNER)
+                page.locator("#token").press("Enter")
+                expect(page.locator("article b")).to_have_text(["0 / 4", "0 / 4"])
+                page.locator("#file").set_input_files(view)
+                expect(page.locator("h2")).to_have_text(["run-02"])
+                expect(page.locator("article b")).to_have_text("0 / 4")
+                expect(page.locator(".note")).to_contain_text("WEX-SP")
+                page.locator("#all").click()
+                expect(page.locator("article b")).to_have_text(["0 / 4", "0 / 4"])
+            browser.close()
+            self.assertEqual(runtime.snapshot(self.root)[0], before)
 
     def test_generation_change_between_queries(self):
         sp, grid = self.prepare()
