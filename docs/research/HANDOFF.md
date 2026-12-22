@@ -4,9 +4,10 @@
 
 ## 已完成和未完成
 
-- 初始仓库已整理设计、研究与交接。当前没有 Nexus Rust 工程、服务器、网页或 CI。旧版及沙盘的测试不计作 Nexus 测试。
+- 基于 main 3411dbb，核对时无开放 PR、Issue 或其他远端分支。本地提交 da23bb0 完成第 1 项，见[运行说明](../../README.md)和[进程测试](../../tests/readonly.py)。仅使用合成 JSON 替身。无真实 SP、网页或 CI。
+- Linux 已通过 `cargo fmt --check`、`cargo build --locked --offline`、`cargo clippy --offline --locked --all-targets -- -D warnings`（依赖已预取）。`python3 tests/readonly.py -v` 首次因沙箱禁止监听失败，允许回环监听后 3 组通过。覆盖同名计划、双客户端断开与重启、文件内容不变、拒绝越权和非固定输入、缺目录、身份错配、格式错误和恢复。
+- 静态登记仅比对合成 source 和计划 ID，不能确认完整副本的身份。下一步做第 2 项，先核对真实 CLI 版本和契约，保持替身验收可独立运行。Windows 锁行为尚未实测。
 - 已静态核对 WEX-SP 的 prototype/rust-parity 分支 fb6ebab、WEXPCeasy main 489e78f 的相关实验。后续如有新版本，先比对调用契约。研究记录含固定源码链接。
-- 这轮范围是规划与研究。下一次用户要求施工时，从下方第 1 项开始。工作完成后更新本页，记录真实提交、验证命令、失败和下一步。
 
 ## 已明确的产品方向
 
