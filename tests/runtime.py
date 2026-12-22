@@ -1,6 +1,9 @@
 """Exercise actual SP if WEX_RUNTIME and WEX_GRID are supplied."""
+import hashlib
 import json
+import sqlite3
 import time
+from contextlib import closing
 import os
 from pathlib import Path
 import subprocess
@@ -32,12 +35,10 @@ class Runtime(unittest.TestCase):
             (directory / "layout.json").unlink()
             (directory / ".nexus-source").write_text(source)
 
-    @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
-    def test_real_runtime(self):
+    def prepare(self):
         self.register()
         grid = Path(GRID).read_bytes()
         # Only the pinned four-case example may be stepped in this test.
-        import hashlib
         self.assertEqual(hashlib.sha256(grid.replace(b"\r\n", b"\n")).hexdigest(),
                          "7627028f8dbc4ea48d9d10cbd4076aefe3164cd01691b60fafeed3951e7e2762")
 
@@ -46,6 +47,72 @@ class Runtime(unittest.TestCase):
                                     input=data, capture_output=True, check=True, timeout=15)
             return json.loads(result.stdout)
 
+        return sp, grid
+
+    @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
+    def test_retry_in_isolation(self):
+        # One journal and one trusted writer per temporary layout.
+        sp, grid = self.prepare()
+        folder = "a"
+        sp(folder, "research-create", "layout", data=grid)
+        journal = self.root / "requests.db"
+        def initialize(path):
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE requests (key TEXT PRIMARY KEY, digest TEXT, "
+                       "revision TEXT, target INTEGER, receipt TEXT)")
+
+        initialize(journal)
+
+        def step(key, start, lose_receipt=False):
+            digest = hashlib.sha256(grid + f":{folder}:layout:step:{start}".encode()).hexdigest()
+            with closing(sqlite3.connect(journal)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                old = db.execute("SELECT digest, receipt FROM requests WHERE key=?", (key,)).fetchone()
+                if old:
+                    if old[0] != digest:
+                        raise ValueError("key conflict")
+                    return json.loads(old[1]) if old[1] else None
+                if db.execute("SELECT 1 FROM requests WHERE receipt IS NULL").fetchone():
+                    raise RuntimeError("unknown outcome")
+                revision = sp(folder, "research-status", "layout")
+                self.assertEqual(revision["submitted"], start)
+                window = sp(folder, "research-window", "layout", str(start))
+                self.assertEqual(window["start"], start)
+                self.assertIsNone(window["batch"])
+                target = start + window["count"]
+                db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, NULL)",
+                           (key, digest, json.dumps(revision), target))
+                db.commit()
+                result = sp(folder, "research-local-step", "layout", "128")
+                if lose_receipt:
+                    return None
+                self.assertEqual(result["completed"], target)
+                db.execute("UPDATE requests SET receipt=? WHERE key=?", (json.dumps(result), key))
+                db.commit()
+                return result
+
+        self.assertEqual(step("first", 0)["completed"], 3)
+        self.assertEqual(step("first", 0)["completed"], 3)
+        self.assertEqual(sp(folder, "research-status", "layout")["completed"], 3)
+        with self.assertRaises(ValueError):
+            step("first", 3)
+        self.assertEqual(step("continue", 3)["completed"], 4)
+        self.assertEqual(step("first", 0)["completed"], 3)
+
+        # Separate journal and plan for a crash before recording the receipt.
+        journal = self.root / "unknown.db"
+        initialize(journal)
+        folder = "b"
+        sp(folder, "research-create", "layout", data=grid)
+        self.assertIsNone(step("lost", 0, lose_receipt=True))
+        self.assertIsNone(step("lost", 0))
+        with self.assertRaises(RuntimeError):
+            step("continue", 3)
+        self.assertEqual(sp(folder, "research-status", "layout")["completed"], 3)
+
+    @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
+    def test_real_runtime(self):
+        sp, grid = self.prepare()
         for folder in ["a", "b"]:
             sp(folder, "research-create", "layout", data=grid)
             sp(folder, "research-queue-create", "demo",
