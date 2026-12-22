@@ -101,6 +101,33 @@ function windowText({batch, batch_id, start, count}, index) {
   return batch_id + " · 序号 " + start + "–" + (start + count - 1) + " · " + state;
 }
 
+// Never render raw provider or filesystem diagnostics in a card.
+async function reportFailure(card, key, controller, response) {
+  if (response.status === 401) return disconnect("会话无效，请重新输入令牌。");
+  const code = await response.text();
+  if (card[key] !== controller) return;
+  const messages = new Map([
+    ["denied", "无权查看此运行"],
+    ["verify_identity", "来源身份不符，请在本机核对登记目录。"],
+    ["stale_response", "来源或授权已变化，请刷新计划。"],
+    ["access_unavailable", "授权配置不可用，请检查本机配置。"],
+    ["source_unavailable", "来源不可用，请检查目录和读取权限。"],
+    ["runtime_unavailable", "WEX-SP 不可用，请检查本机程序。"],
+    ["busy", "查询已满，请稍后刷新。"],
+    ["runtime_timeout", "查询超时，请稍后刷新。"],
+    ["output_limit", "查询结果超过容量限制。"],
+    ["invalid_status", "上游结果不符合约定。"],
+    ["runtime_failed", "WEX-SP 查询失败。"]
+  ]);
+  if (response.status === 502 && key !== "request") {
+    const label = key === "queue" ? "队列不可用" : "批次不可用";
+    card.find(key === "queue" ? ".queue p" : ".result").textContent =
+      label + " · " + (messages.get(code) || "请刷新计划。");
+    return;
+  }
+  reset(card, messages.get(code) || "查询失败，请刷新计划。", true);
+}
+
 async function readDetail(card, kind) {
   const {find, run} = card;
   const queue = kind === "queue";
@@ -120,14 +147,7 @@ async function readDetail(card, kind) {
       signal: controller.signal, cache: "no-store", redirect: "error"
     });
     if (card[kind] !== controller) return;
-    if (response.status === 401) return disconnect("会话无效，请重新输入令牌。");
-    if (response.status === 403) return reset(card, "无权查看此运行", true);
-    if (response.status === 409) return reset(card, "来源或授权已变化，请刷新计划", true);
-    if (response.status === 502) {
-      result.textContent = queue ? "队列不可用，请检查 demo 配置。" : "批次不可用，请刷新计划。";
-      return;
-    }
-    if (!response.ok) return reset(card, "读取失败，请刷新计划", true);
+    if (!response.ok) return await reportFailure(card, kind, controller, response);
     const data = await response.json();
     if (card[kind] !== controller) return;
     if (data.generation !== card.generation) return reset(card, "来源或授权已变化，请刷新计划", true);
@@ -152,12 +172,7 @@ async function read(card) {
       signal: controller.signal, cache: "no-store", redirect: "error"
     });
     if (card.request !== controller) return;
-    if (response.status === 401) return disconnect("会话无效，请重新输入令牌。");
-    if (!response.ok) {
-      const errors = {403:"无权查看此运行",409:"来源或授权已变化，请重新核对",
-        502:"上游结果无效",503:"来源或授权服务不可用",504:"查询超时"};
-      return reset(card, errors[response.status] || "查询失败", true);
-    }
+    if (!response.ok) return await reportFailure(card, "request", controller, response);
     const data = await response.json();
     if (card.request !== controller) return;
     if (data.run !== card.run) return reset(card, "运行引用不符", true);

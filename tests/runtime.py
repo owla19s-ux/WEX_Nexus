@@ -56,7 +56,7 @@ class Runtime(unittest.TestCase):
         sp("a", "research-create", "layout", data=grid)
         original = self.root / "a"
         access = self.root / "access.json"
-        grant = dict(owner=True, viewer=True, generation=1)
+        grant = dict(owner=True, viewer=True, generation=1, directory_id=api.directory_id(original))
         access.write_text(json.dumps({"run-01": grant}))
         with api.service(self.root, RUNTIME, access) as address:
             client = self.client(address)
@@ -69,6 +69,16 @@ class Runtime(unittest.TestCase):
             rebound = self.query(client, api.A, api.VIEWER)
             self.assertEqual(first["status"], rebound["status"])
             self.assertEqual(rebound["generation"], "2")
+        # A fresh service must reject a clone even when it has the same marker and plan.
+        saved = moved.rename(self.root / "saved")
+        shutil.copytree(saved, moved)
+        with api.service(self.root, RUNTIME, access) as address:
+            client = self.client(address)
+            for path in [api.A, "/progress/run-01", "/research-queue-status/run-01",
+                         "/research-window/run-01/0"]:
+                self.assertEqual(self.query(client, path, api.VIEWER, 409), b"verify_identity")
+        moved.rename(self.root / "clone")
+        saved.rename(moved)
         # Leave the original path unavailable to prove the configured path is used.
         original.rename(self.root / "copy")
         before, _ = snapshot(self.root)

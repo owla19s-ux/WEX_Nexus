@@ -12,6 +12,11 @@ import unittest
 
 OWNER, VIEWER = secrets.token_hex(24), secrets.token_hex(24)
 A, B = "/research-status/run-01", "/research-status/run-02"
+BINARY = Path("target/debug/wex-nexus" + (".exe" if os.name == "nt" else ""))
+
+
+def directory_id(path):
+    return subprocess.check_output([BINARY, "--directory-id", path], text=True, timeout=5).strip()
 
 
 @contextmanager
@@ -23,9 +28,8 @@ def service(root, runtime=None, access=None):
         env["NEXUS_ACCESS"] = str(access)
     if runtime:
         env["NEXUS_SP_BIN"] = str(runtime)
-    binary = Path("target/debug/wex-nexus" + (".exe" if os.name == "nt" else ""))
     with subprocess.Popen(
-        [binary], stdout=subprocess.PIPE, text=True,
+        [BINARY], stdout=subprocess.PIPE, text=True,
         env=env,
     ) as process:
         try:
@@ -144,6 +148,33 @@ class ReadOnly(unittest.TestCase):
             self.query(client, A, VIEWER, 409)
             register(3, original)
             self.query(client, A, VIEWER)
+
+    def test_pinned_identity_across_restarts(self):
+        folder = self.root / "a"
+        pin = directory_id(folder)
+        self.assertTrue(pin)
+        access = self.root / "access.json"
+        grant = dict(owner=True, viewer=True, generation=1, directory_id=pin)
+        access.write_text(json.dumps({"run-01": grant}))
+        with service(self.root, access=access) as address:
+            first = self.query(self.client(address), A, VIEWER)
+            self.assertNotIn(pin, json.dumps(first))
+        moved = folder.rename(self.root / "moved")
+        shutil.copytree(moved, folder)
+        self.assertEqual(directory_id(moved), pin)
+        self.assertNotEqual(directory_id(folder), pin)
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            self.assertEqual(self.query(client, A, VIEWER, 409), b"verify_identity")
+            grant.update(directory=str(moved.resolve()), generation=2)
+            access.write_text(json.dumps({"run-01": grant}))
+            self.assertEqual(self.query(client, A, VIEWER)["status"], first["status"])
+            for key, value in [("directory_id", None), ("directory_Id", pin)]:
+                invalid = dict(grant)
+                del invalid["directory_id"]
+                invalid[key] = value
+                access.write_text(json.dumps({"run-01": invalid}))
+                self.query(client, A, VIEWER, 503)
 
     def test_static_copy_and_restore(self):
         folder = self.root / "a"

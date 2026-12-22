@@ -47,11 +47,19 @@ struct Observation {
 type Error = (StatusCode, &'static str);
 
 #[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct Grant {
+    #[serde(default, deserialize_with = "explicit_id")]
+    directory_id: Option<String>,
     generation: u64,
     directory: Option<PathBuf>,
     owner: bool,
     viewer: bool,
+}
+
+// Omitting the pin keeps legacy configurations valid. Explicit null must fail closed.
+fn explicit_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 async fn grant(server: &Server, run: &str, owner: bool) -> Result<Option<Grant>, Error> {
@@ -135,6 +143,9 @@ async fn status(
     let binding =
         identity::Directory::open(dir.clone(), initial.as_ref().map_or(0, |g| g.generation))
             .await?;
+    if let Some(expected) = initial.as_ref().and_then(|g| g.directory_id.as_deref()) {
+        binding.check_id(expected)?;
+    }
     server.registry.check(run, &binding)?;
     let result = if let Some(binary) = &server.binary {
         sp::query(binary, &dir, source, action).await
@@ -208,6 +219,23 @@ fn session(name: &str) -> String {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    if let Some(option) = args.next() {
+        let usage = || std::io::Error::other("usage: wex-nexus [--directory-id DIRECTORY]");
+        let path = args.next().ok_or_else(usage)?;
+        if option != "--directory-id" || args.next().is_some() {
+            return Err(usage());
+        }
+        let dir = identity::Directory::open(path.into(), 0)
+            .await
+            .map_err(|_| std::io::Error::other("cannot open directory"))?;
+        println!(
+            "{}",
+            dir.local_id()
+                .map_err(|_| std::io::Error::other("directory identity unavailable"))?
+        );
+        return Ok(());
+    }
     let binary = env::var_os("NEXUS_SP_BIN").map(PathBuf::from);
     if let Some(path) = &binary {
         assert!(

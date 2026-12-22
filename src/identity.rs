@@ -15,6 +15,32 @@ pub struct Directory {
 }
 
 impl Directory {
+    // Use the open handle, never a second path lookup, to identify this object.
+    #[cfg(unix)]
+    pub fn local_id(&self) -> Result<String, Error> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = self.handle.as_file().metadata().map_err(|_| UNAVAILABLE)?;
+        Ok(format!("unix-{:x}-{:x}", meta.dev(), meta.ino()))
+    }
+
+    #[cfg(windows)]
+    pub fn local_id(&self) -> Result<String, Error> {
+        let info =
+            winapi_util::file::information(self.handle.as_file()).map_err(|_| UNAVAILABLE)?;
+        Ok(format!(
+            "win-{:x}-{:x}",
+            info.volume_serial_number(),
+            info.file_index()
+        ))
+    }
+
+    pub fn check_id(&self, expected: &str) -> Result<(), Error> {
+        if self.local_id()? != expected {
+            return Err(MISMATCH);
+        }
+        Ok(())
+    }
+
     pub async fn open(path: PathBuf, generation: u64) -> Result<Self, Error> {
         tokio::task::spawn_blocking(move || {
             // Avoid opening a named pipe in place of an unavailable directory.
