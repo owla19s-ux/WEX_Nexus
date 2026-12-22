@@ -220,7 +220,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     let owner = authenticate(&server, &headers, &uri)?;
     let workspace = server.runtime.acquire()?;
     let policy = grants(&server).await?;
-    let _current = server.runtime.validate(&workspace)?;
+    let current = server.runtime.validate(&workspace)?;
     let mut generations = std::collections::BTreeMap::new();
     let mut by_run = std::collections::BTreeMap::new();
     let mut recipes = std::collections::BTreeMap::new();
@@ -228,7 +228,10 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     let mut steps_by_run = std::collections::BTreeMap::new();
     let mut recipes_by_run = std::collections::BTreeMap::new();
     for run in workspace.runs.iter() {
-        let actions = permitted(run, owner, policy.as_ref());
+        let Some(bound) = workspace::BoundRun::acquire(&current, run) else {
+            continue;
+        };
+        let actions = permitted(&bound.run, owner, policy.as_ref());
         if actions.is_empty() {
             continue;
         }
@@ -302,6 +305,9 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         .iter()
         .find(|r| r.id == reference)
         .ok_or(unknown)?;
+    // Use the registered definition for authorization if its service is offline.
+    let bound = server.runtime.bind(entry);
+    let entry = bound.as_ref().map_or(entry, |active| &active.run);
     let run = entry.id.as_str();
     if !entry.supports(operation) {
         return Err(unknown);
@@ -313,6 +319,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
             return Err((StatusCode::FORBIDDEN, "denied"));
         }
     }
+    let active = bound.as_ref().map_err(|e| *e)?;
     let generation = generation_token(initial.as_ref());
     check_version(&headers, "x-nexus-generation", Some(&generation))?;
     check_version(
@@ -332,13 +339,18 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         binding.check_id(expected)?;
     }
     server.registry.check(run, &binding)?;
+    {
+        let current = server.runtime.validate_query(&query)?;
+        active.validate(&current)?;
+    }
     let result = entry.execute(&dir, operation, index, recipe).await;
     let identity_result = binding.verify().await;
     // An upstream failure must not mask a revocation during the query.
     if initial != grant(&server, entry, owner, operation).await?.0 {
         return Err((StatusCode::CONFLICT, "stale_response"));
     }
-    let _current = server.runtime.validate_query(&query)?;
+    let current = server.runtime.validate_query(&query)?;
+    active.validate(&current)?;
     identity_result?;
     let plan = result?;
     server.registry.bind(run, binding)?;

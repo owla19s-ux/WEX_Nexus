@@ -1,5 +1,6 @@
 use crate::{
     composition::{Catalog, Recipe},
+    source::Provider,
     Error, Run, StatusCode,
 };
 use std::sync::{Arc, RwLock, RwLockReadGuard};
@@ -35,6 +36,38 @@ impl Query {
     }
 }
 
+pub struct BoundRun {
+    pub run: Run,
+    lease: Lease,
+}
+
+fn provider_key(name: &str) -> String {
+    format!("provider/{name}")
+}
+
+impl BoundRun {
+    pub fn acquire(scope: &Scope, registration: &Run) -> Option<Self> {
+        let name = registration.provider.name;
+        let lease = scope.acquire(&provider_key(name))?;
+        let provider = lease.get::<Arc<Provider>>()?;
+        if provider.name != name {
+            return None;
+        }
+        let run = Run {
+            provider: provider.clone(),
+            ..registration.clone()
+        };
+        Some(Self { run, lease })
+    }
+
+    pub fn validate(&self, scope: &Scope) -> Result<(), Error> {
+        if !scope.current(&provider_key(self.run.provider.name), &self.lease) {
+            return Err((StatusCode::CONFLICT, "stale_response"));
+        }
+        Ok(())
+    }
+}
+
 pub struct Runtime(RwLock<Scope>);
 
 impl Runtime {
@@ -43,6 +76,16 @@ impl Runtime {
         let runs = Arc::new(runs);
         let recipes = Arc::new(recipes);
         let invalid = |e| std::io::Error::other(format!("workspace registration: {e:?}"));
+        // Providers are independent. A missing adapter must not suspend all runs.
+        for run in runs.iter() {
+            let key = provider_key(run.provider.name);
+            if scope.state(&key).is_none() {
+                let provider = run.provider.clone();
+                scope
+                    .register(&key, &[], move |_| Ok(provider.clone()))
+                    .map_err(invalid)?;
+            }
+        }
         scope
             .register("workspace", &["runs", "recipes"], |deps| {
                 Ok(Workspace {
@@ -126,6 +169,12 @@ impl Runtime {
             .update_checked("recipes", move |_| Ok(next.clone()))
             .map_err(|_| UNAVAILABLE)?;
         Ok(true)
+    }
+
+    pub fn bind(&self, registration: &Run) -> Result<BoundRun, Error> {
+        let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
+        BoundRun::acquire(&scope, registration)
+            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable"))
     }
 
     pub fn query(&self, name: Option<&str>) -> Result<Query, Error> {
@@ -367,4 +416,82 @@ fn rejected_catalog_keeps_discovery_and_inflight_recipe_current() {
     assert_eq!(runtime.publish(Catalog::new()), Ok(true));
     assert!(runtime.validate(&discovery).is_err());
     assert!(runtime.validate_query(&request).is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn provider_restart_isolated_by_service_instance() {
+    use crate::{capabilities, status, Server};
+    use axum::{
+        extract::State,
+        http::{header, HeaderMap},
+    };
+    let runs =
+        crate::source::load("fixtures".into(), None, Some("fixtures/runs.json".into())).unwrap();
+    let runtime = Arc::new(Runtime::new(runs, Catalog::new()).unwrap());
+    let server = Server {
+        reload: None,
+        runtime: runtime.clone(),
+        registry: Default::default(),
+        access: None,
+        owner: "owner".into(),
+        viewer: "viewer".into(),
+    };
+    let headers = |owner: bool| {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            if owner {
+                "Bearer owner"
+            } else {
+                "Bearer viewer"
+            }
+            .parse()
+            .unwrap(),
+        );
+        h
+    };
+    let discover = || {
+        capabilities(
+            State(server.clone()),
+            headers(true),
+            "/capabilities".parse().unwrap(),
+        )
+    };
+    let call =
+        |owner, path: &str| status(State(server.clone()), headers(owner), path.parse().unwrap());
+    let snapshot = runtime.acquire().unwrap();
+    let old = runtime.bind(&snapshot.runs[0]).unwrap();
+    let counts = runtime.bind(&snapshot.runs[2]).unwrap();
+    let before = discover().await.unwrap().1 .0;
+    let key = provider_key("fixture");
+    runtime.0.write().unwrap().remove(&key).unwrap();
+    let partial = discover().await.unwrap().1 .0;
+    assert_eq!(partial["runs"], serde_json::json!(["run-03"]));
+    assert_eq!(partial["providers"], serde_json::json!({"run-03":"counts"}));
+    assert!(call(true, "/progress/run-03").await.is_ok());
+    assert_eq!(
+        call(false, "/progress/run-02").await.err(),
+        Some((StatusCode::FORBIDDEN, "denied"))
+    );
+    assert_eq!(
+        call(true, "/progress/run-01").await.err(),
+        Some((StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable"))
+    );
+    let adapter = old.run.provider.clone();
+    runtime
+        .0
+        .write()
+        .unwrap()
+        .register(&key, &[], move |_| Ok(adapter.clone()))
+        .unwrap();
+    {
+        let current = runtime.0.read().unwrap();
+        assert_eq!(
+            old.validate(&current),
+            Err((StatusCode::CONFLICT, "stale_response"))
+        );
+        assert!(counts.validate(&current).is_ok());
+    }
+    assert_eq!(discover().await.unwrap().1 .0, before);
+    assert!(call(true, "/progress/run-01").await.is_ok());
 }

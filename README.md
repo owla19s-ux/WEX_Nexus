@@ -52,6 +52,8 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 
 服务启动时将每条运行记录绑定到本机已注册的提供方。能力发现、权限过滤与执行共用该提供方的操作表。未配置 NEXUS_SP_BIN 时不注册 wex-sp，登记表引用未注册名称会使启动失败。提供方由 Rust 代码注册，配置文件只能选择已有名称。
 
+运行时为每种已使用的提供方登记一个独立的 `provider/<名称>` 服务，OWNER 可在 `/runtime/services` 查看。服务撤回后，能力发现跳过对应运行，其他来源继续可用。已授权的直接查询返回 `503 provider_unavailable`。执行前和提交结果前均核对服务实例，同名重建也会使旧租约失效。这里的状态仅表示进程内适配器可用，不检测外部程序或文件。当前没有 HTTP 装卸入口。
+
 接入真实 SP 时复制登记表示例到私有目录，将第一项改为 wex-sp，directory 指向已核对的 SP 目录，按下文设置 NEXUS_SP_BIN、NEXUS_FIXTURES 和来源标记。其余项仍可用文件。两类输入文件限 64 KiB。
 
 `GET /read-counts/run-03` 返回状态中的 source、scope、read_at_ms、finished 和 counts。独立文件要求 scope 为 whole，counts 严格包含 total、completed、failed、interrupted 四个非负整数。completed 只统计成功项。终态之和不可超过总数。finished 可省略，读取时为 null。局部范围、缺字段或计数冲突返回 502，来源错配返回 409。

@@ -90,7 +90,7 @@ impl Registry {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Run<P = Arc<Provider>> {
     pub id: String,

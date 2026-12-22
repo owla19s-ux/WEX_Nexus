@@ -86,7 +86,7 @@ class ReadOnly(unittest.TestCase):
             ready = dict(state="ready", needs=[], missing=[])
             self.assertEqual(self.query(client, path, OWNER), {
                 "composition_reload": "disabled",
-                "services": {"runs": ready, "recipes": ready,
+                "services": {"runs": ready, "recipes": ready, "provider/fixture": ready,
                              "workspace": dict(ready, needs=["runs", "recipes"])},
             })
 
