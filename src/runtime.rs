@@ -1,5 +1,9 @@
 //! Process-local services. Mutations are serialized by the scope owner.
-use std::{any::Any, collections::BTreeMap, sync::Arc};
+use std::{
+    any::Any,
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 
 type Value = Box<dyn Any + Send + Sync>;
 type Factory = Box<dyn Fn(&Bindings) -> Result<Value, String> + Send + Sync>;
@@ -48,11 +52,17 @@ impl Bindings {
     }
 }
 
+struct Failure {
+    reason: String,
+    // Remember identity without keeping obsolete provider resources alive.
+    providers: BTreeMap<String, Weak<Instance>>,
+}
+
 struct Entry {
     needs: Vec<String>,
     start: Factory,
     active: Option<Lease>,
-    failure: Option<String>,
+    failure: Option<Failure>,
 }
 
 #[derive(Default)]
@@ -75,8 +85,8 @@ impl Scope {
 
     pub fn state(&self, name: &str) -> Option<State> {
         let e = self.entries.get(name)?;
-        Some(if let Some(reason) = &e.failure {
-            State::Failed(reason.clone())
+        Some(if let Some(failure) = &e.failure {
+            State::Failed(failure.reason.clone())
         } else if e.active.is_some() {
             State::Ready
         } else {
@@ -186,9 +196,6 @@ impl Scope {
     fn reconcile(&mut self) {
         for name in &self.order {
             let entry = &self.entries[name];
-            if entry.failure.is_some() {
-                continue;
-            }
             let bindings = entry
                 .needs
                 .iter()
@@ -197,8 +204,16 @@ impl Scope {
             let entry = self.entries.get_mut(name).unwrap();
             let Some(map) = bindings else {
                 entry.active = None;
+                entry.failure = None;
                 continue;
             };
+            if entry.failure.as_ref().is_some_and(|failure| {
+                map.iter()
+                    .all(|(name, lease)| failure.providers[name].ptr_eq(&Arc::downgrade(&lease.0)))
+            }) {
+                continue;
+            }
+            entry.failure = None;
             if entry
                 .active
                 .as_ref()
@@ -215,7 +230,16 @@ impl Scope {
                         dependencies,
                     })))
                 }
-                Err(error) => entry.failure = Some(error),
+                Err(reason) => {
+                    entry.failure = Some(Failure {
+                        reason,
+                        providers: dependencies
+                            .0
+                            .iter()
+                            .map(|(name, lease)| (name.clone(), Arc::downgrade(&lease.0)))
+                            .collect(),
+                    })
+                }
             }
         }
     }

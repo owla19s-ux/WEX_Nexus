@@ -12,7 +12,7 @@
 | [Fiber 就绪与换代](https://github.com/DeepSeek-AI/deepseek-harness/blob/9e7a095/vendor/cordis/src/fiber.ts#L625-L735) 结合修订与依赖实现身份，忽略已过期的激活失败 | 登记和可调用分开。每次激活产生新实例，替换提供方时只重建依赖链 |
 | [新版卸载顺序](https://github.com/DeepSeek-AI/deepseek-harness/blob/9e7a095/vendor/cordis/src/fiber.ts#L734-L768) 先等待依赖方清理 | 消费者持有提供方的租约。实例先释放自身资源，再释放依赖。撤销后新请求无法取得旧实例 |
 | [配置实验](https://github.com/DeepSeek-AI/deepseek-harness/blob/9e7a095/scripts/cordis-core-lifecycle.spec.ts#L26-L102) 覆盖加载中反复更新和过期失败 | 首版串行变更，先验证候选配置，再替换。请求结束核对租约身份，禁止迟到响应冒充当前结果 |
-| [Loader](https://github.com/DeepSeek-AI/deepseek-harness/blob/9e7a095/vendor/loader/src/config/tree.ts#L109-L123) 等待任务结束，[启动层](https://github.com/DeepSeek-AI/deepseek-harness/blob/9e7a095/packages/boot/app-boot/src/index.ts#L1378-L1400) 另行审计未激活项 | 启动前确认必需服务已就绪。缺依赖可等待，启动错误需显式处理 |
+| [Loader](https://github.com/DeepSeek-AI/deepseek-harness/blob/9e7a095/vendor/loader/src/config/tree.ts#L109-L123) 等待任务结束，[启动层](https://github.com/DeepSeek-AI/deepseek-harness/blob/9e7a095/packages/boot/app-boot/src/index.ts#L1378-L1400) 另行审计未激活项 | 启动前确认必需服务已就绪。缺依赖可等待，同一组依赖实例上的启动错误需显式重试。依赖撤回后转为等待，提供方换代或恢复时重新激活，旧错误不阻塞新实例 |
 | [事件分发](https://github.com/DeepSeek-AI/deepseek-harness/blob/9e7a095/vendor/cordis/src/events.ts#L224-L264) 区分等待全部完成和同步通知 | 首轮保留生命周期状态查询。通用事件总线、脚本插件和跨进程调度后置 |
 
 ## 首轮边界

@@ -111,3 +111,48 @@ async fn rejected_update_and_late_completion() {
     assert_eq!(late.get::<u32>(), s.acquire("b").unwrap().get::<u32>());
     assert!(!s.current("b", &late));
 }
+
+#[test]
+fn failed_activation_is_scoped_to_its_dependency_instances() {
+    use std::sync::atomic::AtomicUsize;
+    let mut scope = Scope::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    scope.register("input", &[], |_| Ok(false)).unwrap();
+    scope.register("config", &[], |_| Ok(7u32)).unwrap();
+    scope
+        .register("consumer", &["input", "config"], move |deps| {
+            count.fetch_add(1, Ordering::Relaxed);
+            if !*deps.get::<bool>("input")? {
+                return Err("not ready".into());
+            }
+            deps.get::<u32>("config").copied()
+        })
+        .unwrap();
+    scope
+        .register("output", &["consumer"], |deps| {
+            deps.get::<u32>("consumer").copied()
+        })
+        .unwrap();
+    let old = scope.acquire("input").unwrap();
+    scope.register("unrelated", &[], |_| Ok(())).unwrap();
+    assert!(scope
+        .update("input", |_| Err::<bool, _>("invalid".into()))
+        .is_err());
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    scope.update("input", |_| Ok(true)).unwrap();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(scope.acquire("output").unwrap().get::<u32>(), Some(&7));
+    assert!(!scope.current("input", &old));
+    scope.update("input", |_| Ok(false)).unwrap();
+    assert!(matches!(scope.state("consumer"), Some(State::Failed(_))));
+    assert!(scope.acquire("output").is_none());
+    scope.remove("input").unwrap();
+    assert_eq!(
+        scope.state("consumer"),
+        Some(State::Waiting(vec!["input".into()]))
+    );
+    scope.register("input", &[], |_| Ok(true)).unwrap();
+    assert_eq!(scope.state("output"), Some(State::Ready));
+    assert_eq!(attempts.load(Ordering::Relaxed), 4);
+}
