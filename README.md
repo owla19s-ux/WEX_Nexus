@@ -92,3 +92,26 @@ WEX_GRID="$SP/docs/research/grid.json" python3 tests/web.py -v
 ```
 
 无 SP 环境变量时仅运行文件替身用例。真实 CLI 用例在临时目录核对两次开页、刷新和关闭前后的业务文件。
+
+### 队列观察
+
+WEX-SP 卡片中的“查询队列 demo”按需显示阻塞、失败与中断原因以及归档状态。仅支持当前 layout 是唯一成员的 demo 队列。队列和计划引用同一份进度，页面不会累加两者。未创建队列时仍可查看计划。查询时会重新核权，刷新计划后清空旧队列结果。
+
+### Windows 原生验收
+
+[Windows read-only acceptance](.github/workflows/windows-readonly.yml) 仅支持手动触发。工作流进入默认分支后才能从 GitHub Actions 手动运行。使用固定的 SP 提交和临时样例，不访问用户实验目录。
+
+本地 PowerShell 也可复现。先将 $SP 设为上述 SP 检出的绝对路径，在 Nexus 根目录执行。
+
+```powershell
+Push-Location $SP
+try { cargo build --locked -p wex-runtime } finally { Pop-Location }
+cargo build --locked
+cargo test --locked
+python tests/readonly.py -v
+$env:WEX_RUNTIME = (Resolve-Path "$SP/wex-server/target/debug/wex-runtime.exe").Path
+$env:WEX_GRID = (Resolve-Path "$SP/docs/research/grid.json").Path
+python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_real_runtime Runtime.test_retry_in_isolation
+```
+
+锁测试只在进程退出后的测试临时目录重置 .graph-transaction.lock，检查首次读取重新创建、已有内容保留、只读拒绝和恢复。业务文件单独比对。不要对实际任务目录做上述锁操作。Linux 的 Windows 目标 cargo check 不执行这些原生断言。

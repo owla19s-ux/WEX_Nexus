@@ -10,7 +10,9 @@
 - [复现命令](../../README.md#复现-linux-验收)在 Linux 通过。构建、格式、Clippy、2 个 Rust 测试、4 个合成 HTTP 测试、4 个运行时测试（2 个真实 SP、2 个 POSIX 替身）。SP 构建产物位于 wex-server/target/debug，首次按默认 target/debug 查找失败，已改正。只读前后业务文件内容一致，.graph-transaction.lock 前后均未出现。Windows 尚未实测。
 - e5cc5cf 增加 [WEX_1 本机只读对照页](../../README.md#网页对照)，路径 /。手动刷新时重新鉴权，断开清除数据。Linux 全量复跑通过，原 10 个测试加 2 个 [Chromium 测试](../../tests/web.py)。真实 SP 对照始终为 3/4、0/4，反复刷新、关闭重开后业务文件一致。文件替身覆盖桌面和窄屏、撤权、来源离线和恢复。未做主动推送撤权。
 - 48377d0 增加按需局部批次查询。真实 SP 浏览器复测通过，序号 0 所在批次已归档，序号 3 尚未提交，计划仍为 3/4。合成模式隐藏局部入口。
-- 下一步优先在 Windows 单列事务锁变化并复跑真实 CLI。扩大队列范围前逐项核权。尚无 CI、通用组合编辑器或生产写接口。旧版实验不计入 Nexus 验收。
+- 8c55bc3 增加[原生 Windows 验收入口](../../README.md#windows-原生验收)，仅手动运行。当前 Linux 上 Nexus 的 `cargo check --locked --target x86_64-pc-windows-msvc --all-targets` 与 SP 同目标的 `cargo check --locked --target x86_64-pc-windows-msvc -p wex-runtime` 通过。未运行 Windows 进程或 Actions。
+- 1613d0b 网页按需观察单成员 demo 队列。校验归档、阻塞与成员一致，拒绝多成员或错配。Linux 复跑格式、Clippy、构建及 14 项测试通过（Rust 2、合成 HTTP 4、运行时 6、浏览器 2）。真实 SP 覆盖未阻塞、队列缺失、Linux 无事务锁文件；阻塞和矛盾结果使用替身。
+- 下一步优先取得 Windows 原生锁验收结果。扩大队列范围前逐项核权。暂无通用组合编辑器或生产写接口。旧版实验不计入 Nexus 验收。
 
 ## 已明确的产品方向
 
