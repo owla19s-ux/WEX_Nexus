@@ -48,6 +48,27 @@ impl Step {
     }
 }
 
+// Discovery exposes the same typed steps used by the compiler, grouped by run.
+// Steps are not endpoints. Only an administrator-registered recipe can execute.
+pub fn available_steps(actions: &[Operation]) -> Vec<Value> {
+    use Step::*;
+    if !actions.contains(&Operation::Progress) {
+        return Vec::new();
+    }
+    [ReadCounts, ResearchStatus, Summarize, Describe, Exceptions]
+        .into_iter()
+        .filter_map(|step| {
+            let signature = step.signature();
+            actions.contains(&signature.permission).then(|| {
+                json!({
+                    "id":step, "signature":signature,
+                    "can_finish":matches!(signature.output,Kind::Summary|Kind::Description)
+                })
+            })
+        })
+        .collect()
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {

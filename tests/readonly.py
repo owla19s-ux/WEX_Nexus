@@ -71,6 +71,26 @@ class ReadOnly(unittest.TestCase):
         self.assertNotIn(str(self.root).encode(), body)
         return body
 
+    def test_steps_follow_permissions(self):
+        access = self.root / "access.json"
+        rule = dict(generation=1, viewer=["progress", "read-counts"], owner=True)
+        access.write_text(json.dumps({"run-01": rule, "run-02": rule}))
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities", VIEWER)
+            steps = catalog["steps_by_run"]
+            self.assertEqual(list(steps), ["run-01"])
+            self.assertEqual([item["id"] for item in steps["run-01"]],
+                             ["read-counts", "summarize", "describe", "exceptions"])
+            self.assertEqual(steps["run-01"][0]["signature"],
+                             dict(input="run", output="counts", permission="read-counts"))
+            self.query(client, "/compositions/brief/run-01", VIEWER, 403)
+            rule.update(generation=2, viewer=["read-counts"])
+            access.write_text(json.dumps({"run-01": rule}))
+            catalog = self.query(client, "/capabilities", VIEWER)
+            self.assertEqual(catalog["steps_by_run"], {"run-01": []})
+            self.query(client, "/compositions/overview/run-01", VIEWER, 403)
+
     def test_invalid_registry(self):
         registry = self.root / "runs.json"
         first = json.loads(registry.read_text())[0]

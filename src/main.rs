@@ -197,6 +197,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     let mut by_run = std::collections::BTreeMap::new();
     let mut recipes = std::collections::BTreeMap::new();
     let mut providers = std::collections::BTreeMap::new();
+    let mut steps_by_run = std::collections::BTreeMap::new();
     let mut recipes_by_run = std::collections::BTreeMap::new();
     for run in server.runs.iter() {
         let actions = permitted(run, owner, policy.as_ref());
@@ -210,6 +211,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
                 recipes.entry(name).or_insert_with(|| recipe.describe());
             }
         }
+        steps_by_run.insert(&run.id, composition::available_steps(&actions));
         providers.insert(&run.id, run.provider);
         recipes_by_run.insert(&run.id, names);
         by_run.insert(&run.id, actions);
@@ -228,9 +230,11 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     .collect();
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(
-            serde_json::json!({"runs":runs,"actions":actions,"actions_by_run":by_run,"compositions":recipes,"providers":providers,"compositions_by_run":recipes_by_run}),
-        ),
+        Json(serde_json::json!({
+            "runs": runs, "actions": actions, "actions_by_run": by_run,
+            "compositions": recipes, "providers": providers,
+            "compositions_by_run": recipes_by_run, "steps_by_run": steps_by_run
+        })),
     ))
 }
 

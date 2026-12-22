@@ -12,6 +12,63 @@ import runtime
 
 
 class Workspace(unittest.TestCase):
+    def test_visual_draft_and_registration(self):
+        with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            root = Path("fixtures")
+            registry = root / "runs.json"
+            exported = Path(folder) / "composition.json"
+            with api.service(root, runs=registry) as address:
+                page = browser.new_page(viewport={"width": 360, "height": 800})
+                page.goto("http://" + address)
+                page.locator("#token").fill(api.OWNER)
+                page.locator("#token").press("Enter")
+                expect(page.locator("article b")).to_have_text(["3 / 4", "2 / 4", "2 / 4"])
+                requests = []
+                page.on("request", lambda req: requests.append(req.url))
+                page.locator("#builder summary").click()
+                flow = page.locator("#flow select")
+                expect(page.locator("#export")).to_be_disabled()
+                flow.first.select_option("research-status")
+                expect(page.locator("#preview")).to_contain_text("2 / 3")
+                expect(page.locator("#apply")).to_be_disabled()
+                flow.first.select_option("read-counts")
+                expect(page.locator("#preview")).to_contain_text("3 / 3")
+                flow.nth(1).select_option("summarize")
+                flow.nth(2).select_option("exceptions")
+                expect(page.locator("#apply")).to_be_disabled()
+                expect(page.locator("#preview")).to_contain_text("尚未登记")
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                with page.expect_download() as download:
+                    page.locator("#export").click()
+                download.value.save_as(exported)
+                definition, = json.loads(exported.read_text(encoding="utf-8"))
+                self.assertEqual(set(definition), {"id", "label", "steps"})
+                self.assertEqual(definition["steps"], ["read-counts", "summarize", "exceptions"])
+                flow.nth(2).select_option("describe")
+                expect(page.locator("#apply")).to_be_enabled()
+                self.assertEqual(requests, [])
+                page.locator("#apply").click()
+                expect(page.locator("#recipe")).to_have_value("overview")
+                expect(page.locator(".description").last).to_contain_text("失败 1 项")
+                page.locator("#builder summary").click()
+                flow.first.select_option("research-status")
+                expect(flow).to_have_count(2)
+                page.locator("#restore").click()
+                expect(flow.nth(2)).to_have_value("describe")
+                page.locator("#leave").click()
+                expect(flow).to_have_count(0)
+                expect(page.locator("#preview")).to_be_empty()
+                page.close()
+            with api.service(root, runs=registry, compositions=exported) as address:
+                page = browser.new_page()
+                page.goto("http://" + address)
+                page.locator("#token").fill(api.OWNER)
+                page.locator("#token").press("Enter")
+                page.locator("#recipe").select_option(definition["id"])
+                expect(page.locator(".description").last).to_contain_text("合计 2 项")
+            browser.close()
+
     def test_portable_view(self):
         with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:
             root = Path(folder)

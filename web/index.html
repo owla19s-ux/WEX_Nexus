@@ -24,6 +24,18 @@
 <input id="file" type="file" accept=".json" hidden>
 <button class="light" id="leave">断开会话</button></div>
 <label id="mode" hidden>查看方式 <select id="recipe"></select></label>
+<details id="builder" hidden>
+<summary>编排只读组合</summary>
+<p>从左到右选择步骤。编辑草稿不会读取数据，也不会改变下方对照。</p>
+<div id="flow"></div>
+<p id="preview" role="status"></p>
+<div class="tools">
+<button id="apply" disabled>应用并读取</button>
+<button class="light" id="restore">还原草稿</button>
+<button class="light" id="export" disabled>导出组合定义</button>
+</div>
+<small>导出文件只含这一条定义。需在本机登记并重启服务后才能使用新组合。</small>
+</details>
 <p id="pipeline" hidden></p>
 <div id="choose" role="group" aria-label="选择运行" hidden></div>
 <p id="message" role="status">令牌仅在本页内存中使用。</p>

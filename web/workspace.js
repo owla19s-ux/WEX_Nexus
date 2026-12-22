@@ -12,6 +12,113 @@ const stepLabels = {"read-counts":"读取整体计数", "research-status":"读�
   summarize:"汇总", describe:"生成说明", exceptions:"统计失败与中断"};
 
 
+// A draft never becomes an execution request. Only a discovered recipe ID does.
+const kinds = {run:"运行引用", counts:"完整计数", summary:"摘要", description:"说明"};
+
+function clearBuilder() {
+  $("#builder").hidden = true;
+  $("#flow").replaceChildren();
+  $("#preview").textContent = "";
+  for (const id of ["apply", "restore", "export"]) {
+    $("#" + id).onclick = null;
+    $("#" + id).disabled = true;
+  }
+}
+
+function editFlow(catalog, runs) {
+  clearBuilder();
+  const candidates = runs.filter(run => selection === null || selection.includes(run));
+  if (!candidates.length) return;
+  const definitions = Object.entries(catalog.compositions);
+  const initial = steps || [];
+  let draft = initial.slice();
+  const flow = $("#flow");
+  $("#builder").hidden = false;
+  $("#restore").disabled = false;
+  $("#restore").onclick = () => {
+    draft = initial.slice();
+    draw();
+  };
+
+  function draw(focusIndex) {
+    flow.replaceChildren();
+    let compatible = candidates;
+    let inputType = "run";
+    let canFinish = false;
+    const chosen = [];
+    for (let i = 0; ; i++) {
+      const options = new Map();
+      for (const run of compatible) {
+        for (const step of catalog.steps_by_run[run]) {
+          if (step.signature.input === inputType && !chosen.includes(step.id)) {
+            options.set(step.id, step);
+          }
+        }
+      }
+      if (!options.size) break;
+      if (i) {
+        const arrow = document.createElement("i");
+        arrow.textContent = "→";
+        arrow.setAttribute("aria-hidden", "true");
+        flow.append(arrow);
+      }
+      const label = document.createElement("label");
+      const title = document.createElement("span");
+      title.textContent = "0" + (i + 1) + " · " + kinds[inputType];
+      const select = document.createElement("select");
+      select.add(new Option(canFinish ? "保留摘要" : "选择步骤", ""));
+      for (const id of options.keys()) select.add(new Option(stepLabels[id] || id, id));
+      const step = options.get(draft[i]);
+      select.value = step?.id || "";
+      select.onchange = () => {
+        draft = draft.slice(0, i);
+        if (select.value) draft.push(select.value);
+        draw(i);
+      };
+      const hint = document.createElement("small");
+      hint.textContent = step ? "输出 · " + kinds[step.signature.output] :
+        canFinish ? "可选 · 添加文字说明" : "必选";
+      label.append(title, select, hint);
+      flow.append(label);
+      if (!step) break;
+      chosen.push(step.id);
+      compatible = compatible.filter(run =>
+        catalog.steps_by_run[run].some(item => item.id === step.id));
+      inputType = step.signature.output;
+      canFinish = step.can_finish;
+    }
+    draft = chosen;
+    if (focusIndex !== undefined) flow.querySelectorAll("select")[focusIndex]?.focus();
+    const matches = definitions.filter(([, def]) =>
+      JSON.stringify(def.steps) === JSON.stringify(chosen));
+    const match = matches.find(([id]) => id === recipe) || matches[0];
+    const state = !canFinish ? "请补全必选步骤" : match ? "已登记 · " + match[1].label :
+      "尚未登记，可导出定义";
+    $("#preview").textContent = state + "　｜　匹配 " + compatible.length + " / " +
+      candidates.length + " 项 · " + compatible.join("、");
+    $("#apply").disabled = !match || !canFinish;
+    $("#apply").onclick = () => {
+      if (!match || !canFinish) return;
+      recipe = match[0];
+      steps = chosen;
+      $("#builder").open = false;
+      refresh();
+    };
+    $("#export").disabled = !canFinish;
+    $("#export").onclick = () => {
+      if (!canFinish) return;
+      let id = match?.[0] || chosen.join("-");
+      if (!match) {
+        const base = id;
+        for (let n = 2; Object.hasOwn(catalog.compositions, id); n++) id = base + "-" + n;
+      }
+      const label = match?.[1].label || chosen.map(step => stepLabels[step]).join(" · ");
+      downloadJSON([{id, label, steps: chosen}], "wex-composition.json");
+    };
+  }
+  draw();
+}
+
 function createCard(run) {
   const element = $("template").content.firstElementChild.cloneNode(true);
   const find = selector => element.querySelector(selector);
@@ -52,6 +159,7 @@ function reset(card, message, error = false) {
 
 function disconnect(message) {
   token = "";
+  $("#builder").open = false;
   input.value = "";
   form.hidden = false;
   $("#actions").hidden = true;
@@ -211,6 +319,7 @@ async function read(card) {
 }
 
 function clearCards() {
+  clearBuilder();
   cards.forEach(card => reset(card, ""));
   cards = [];
   $("section").replaceChildren();
@@ -287,6 +396,7 @@ async function refresh() {
         (box.disabled ? "（此组合不可用）" : ""));
       chooser.append(label);
     }
+    editFlow(catalog, runs);
     cards = visible.map(createCard);
     $("#save").disabled = !cards.length;
     $("#message").textContent = !runs.length ? "当前没有获准查看的运行。" :
@@ -322,9 +432,13 @@ $("#save").onclick = () => {
     view.composition = recipe;
     view.steps = steps;
   }
+  downloadJSON(view, "wex-progress.json");
+};
+
+function downloadJSON(view, filename) {
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([JSON.stringify(view)], {type: "application/json"}));
-  link.download = "wex-progress.json";
+  link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 };
