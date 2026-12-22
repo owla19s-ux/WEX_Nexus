@@ -1,5 +1,6 @@
 """Exercise actual SP if WEX_RUNTIME and WEX_GRID are supplied."""
 import json
+import time
 import os
 from pathlib import Path
 import subprocess
@@ -57,6 +58,9 @@ class Runtime(unittest.TestCase):
                 plan = self.query(client, api.A, api.VIEWER)["status"]
                 self.assertEqual((plan["completed"], plan["total"], plan["finished"]), (3, 4, False))
             self.assertEqual(self.query(client, api.B, api.OWNER)["status"]["submitted"], 0)
+            progress = self.query(client, "/progress/run-01", api.VIEWER)["status"]
+            self.assertEqual(progress["summary"]["without_terminal_state"], 1)
+            self.assertFalse(progress["finished"])
             queue = self.query(client, "/research-queue-status/run-01", api.VIEWER)["status"]
             self.assertNotIn("submitted", queue)
             self.assertFalse(queue["blocked"])
@@ -76,6 +80,41 @@ class Runtime(unittest.TestCase):
 
         # Explicit test setup only. A fresh instruction may advance the plan.
         self.assertEqual(sp("a", "research-local-step", "layout", "128")["completed"], 4)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_late_response(self):
+        self.register()
+        access = self.root / "access.json"
+        binary = self.root / "stub"
+        folder = self.root / "a"
+        binary.write_text("""#!/bin/sh
+touch "$1/started"
+while [ ! -f "$1/release" ]; do sleep 0.02; done
+echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+""")
+        binary.chmod(0o700)
+
+        def allow(generation):
+            grant = dict(owner=True, viewer=True, generation=generation)
+            access.write_text(json.dumps({"run-01": grant}))
+
+        allow(1)
+        with api.service(self.root, binary, access) as address:
+            client = self.client(address)
+            path = "/progress/run-01"
+            client.request("GET", path, headers={"Authorization": f"Bearer {api.VIEWER}"})
+            deadline = time.monotonic() + 2
+            while not (folder / "started").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            allow(2)
+            (folder / "release").touch()
+            response = client.getresponse()
+            self.assertEqual(response.status, 409)
+            self.assertEqual(response.read(), b"stale_response")
+            self.query(client, path, api.VIEWER)
+            binary.unlink()
+            self.query(client, path, api.VIEWER, 503)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_process_errors(self):

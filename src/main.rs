@@ -1,3 +1,4 @@
+mod progress;
 mod sp;
 use axum::{
     extract::State,
@@ -15,6 +16,7 @@ use tokio::net::TcpListener;
 struct Server {
     root: PathBuf,
     binary: Option<PathBuf>,
+    access: Option<PathBuf>,
     owner: String,
     viewer: String,
 }
@@ -39,6 +41,28 @@ struct Observation {
 
 type Error = (StatusCode, &'static str);
 
+#[derive(Deserialize, PartialEq)]
+struct Grant {
+    generation: u64,
+    owner: bool,
+    viewer: bool,
+}
+
+async fn grant(server: &Server, run: &str, owner: bool) -> Result<Option<Grant>, Error> {
+    let Some(path) = &server.access else {
+        return Ok(None);
+    };
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "access_unavailable");
+    let bytes = tokio::fs::read(path).await.map_err(|_| unavailable)?;
+    let mut grants: std::collections::HashMap<String, Grant> =
+        serde_json::from_slice(&bytes).map_err(|_| unavailable)?;
+    let allowed = grants
+        .remove(run)
+        .filter(|g| if owner { g.owner } else { g.viewer })
+        .ok_or((StatusCode::FORBIDDEN, "denied"))?;
+    Ok(Some(allowed))
+}
+
 async fn status(
     State(server): State<Server>,
     headers: HeaderMap,
@@ -61,6 +85,7 @@ async fn status(
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
     let (action, reference) = match parts.as_slice() {
+        ["", "progress", r] => (Action::Status, *r),
         ["", "research-status", r] => (Action::Status, *r),
         ["", "research-queue-status", r] => (Action::Queue, *r),
         ["", "research-window", r, i] if i.bytes().all(|b| b.is_ascii_digit()) => {
@@ -75,8 +100,10 @@ async fn status(
         _ => return Err(unknown),
     };
     let dir = server.root.join(directory);
-    let plan = if let Some(binary) = server.binary {
-        sp::query(&binary, &dir, source, action).await?
+    let owner = token == server.owner;
+    let initial = grant(&server, run, owner).await?;
+    let mut plan = if let Some(binary) = &server.binary {
+        sp::query(binary, &dir, source, action).await?
     } else {
         if !matches!(action, Action::Status) {
             return Err(unknown);
@@ -89,6 +116,27 @@ async fn status(
         p.validate(source)?;
         serde_json::to_value(p).map_err(|_| invalid)?
     };
+    if parts[1] == "progress" {
+        let p: Plan = serde_json::from_value(plan)
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
+        let counts = progress::Counts {
+            total: p.total,
+            completed: p.completed,
+            failed: p.failed,
+            interrupted: p.interrupted,
+        };
+        let summary = counts
+            .summarize()
+            .ok_or((StatusCode::BAD_GATEWAY, "invalid_counts"))?;
+        let read_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "clock_error"))?
+            .as_millis();
+        plan = serde_json::json!({"source":p.source,"read_at_ms":read_at,"finished":p.finished,"summary":summary});
+    }
+    if initial != grant(&server, run, owner).await? {
+        return Err((StatusCode::CONFLICT, "stale_response"));
+    }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Observation { run, status: plan }),
@@ -127,6 +175,7 @@ async fn main() -> std::io::Result<()> {
     }
     let server = Server {
         binary,
+        access: env::var_os("NEXUS_ACCESS").map(PathBuf::from),
         root: env::var_os("NEXUS_FIXTURES")
             .map(PathBuf::from)
             .unwrap_or_else(|| "fixtures".into()),
@@ -135,6 +184,7 @@ async fn main() -> std::io::Result<()> {
     };
     assert!(server.owner != server.viewer, "sessions must differ");
     let app = Router::new()
+        .route("/progress/{run}", get(status))
         .route("/research-status/{run}", get(status))
         .route("/research-queue-status/{run}", get(status))
         .route("/research-window/{run}/{index}", get(status))

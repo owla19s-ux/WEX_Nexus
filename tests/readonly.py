@@ -15,9 +15,12 @@ A, B = "/research-status/run-01", "/research-status/run-02"
 
 
 @contextmanager
-def service(root, runtime=None):
+def service(root, runtime=None, access=None):
     env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(root))
     env.pop("NEXUS_SP_BIN", None)
+    env.pop("NEXUS_ACCESS", None)
+    if access:
+        env["NEXUS_ACCESS"] = str(access)
     if runtime:
         env["NEXUS_SP_BIN"] = str(runtime)
     binary = Path("target/debug/wex-nexus" + (".exe" if os.name == "nt" else ""))
@@ -79,6 +82,30 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(self.query(fresh, A, VIEWER), a)
             self.assertEqual(self.query(fresh, B, OWNER), b)
         self.assertEqual(snapshot(), original)
+
+    def test_progress_and_revocation(self):
+        access = self.root / "access.json"
+        grant = dict(owner=True, viewer=True, generation=1)
+        access.write_text(json.dumps({"run-01": grant, "run-02": grant}))
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            a, b = "/progress/run-01", "/progress/run-02"
+            first = self.query(client, a, VIEWER)["status"]
+            self.assertEqual(first["summary"]["without_terminal_state"], 1)
+            self.assertEqual(first["source"], "alpha")
+            self.assertGreater(first["read_at_ms"], 0)
+            self.query(client, b, VIEWER, 403)
+            access.write_text(json.dumps({"run-02": grant}))
+            self.query(client, a, VIEWER, 403)
+            self.query(client, A, OWNER, 403)
+            second = self.query(client, b, OWNER)["status"]
+            self.assertTrue(second["finished"])
+            self.assertEqual(second["summary"]["completed"], 2)
+            self.assertEqual(second["summary"]["interrupted"], 1)
+            access.unlink()
+            self.query(client, b, OWNER, 503)
+            access.write_text(json.dumps({"run-01": grant}))
+            self.query(client, a, VIEWER)
 
     def test_access_and_fixed_actions(self):
         with service(self.root) as address:
