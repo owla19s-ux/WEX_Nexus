@@ -50,6 +50,38 @@ class Runtime(unittest.TestCase):
         return sp, grid
 
     @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
+    def test_transaction_lock(self):
+        sp, grid = self.prepare()
+        sp("a", "research-create", "layout", data=grid)
+        # Only touch the test-owned lock after the setup process has exited.
+        lock = self.root / "a" / ".graph-transaction.lock"
+        if os.name == "nt":
+            self.assertTrue(lock.is_file())
+            lock.unlink()
+        before, locks = snapshot(self.root)
+        self.assertEqual(locks, {})
+        with api.service(self.root, RUNTIME) as address:
+            client = self.client(address)
+            expected = self.query(client, api.A, api.VIEWER)
+            self.assertEqual(snapshot(self.root)[0], before)
+            if os.name == "nt":
+                self.assertEqual(lock.read_bytes(), b"")
+                lock.write_bytes(b"preserve")
+                self.assertEqual(self.query(client, api.A, api.VIEWER), expected)
+                self.assertEqual(lock.read_bytes(), b"preserve")
+                try:
+                    lock.chmod(0o444)
+                    self.assertEqual(self.query(client, api.A, api.VIEWER, 502),
+                                     b"runtime_failed")
+                finally:
+                    lock.chmod(0o600)
+                self.assertEqual(self.query(client, api.A, api.VIEWER), expected)
+                self.assertEqual(lock.read_bytes(), b"preserve")
+            else:
+                self.assertFalse(lock.exists())
+        self.assertEqual(snapshot(self.root)[0], before)
+
+    @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
     def test_retry_in_isolation(self):
         # One journal and one trusted writer per temporary layout.
         sp, grid = self.prepare()

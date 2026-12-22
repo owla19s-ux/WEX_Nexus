@@ -1,0 +1,32 @@
+name: Windows read-only acceptance
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  readonly:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: owla19s-ux/WEX-SP
+          ref: fb6ebab5b0dcb839af7a1fcbc432da2873b9c21b
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo build --locked -p wex-runtime
+        working-directory: upstream
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: python tests/readonly.py -v
+      - name: Exercise the actual runtime in temporary directories
+        shell: pwsh
+        run: |
+          $env:WEX_RUNTIME = (Resolve-Path upstream/wex-server/target/debug/wex-runtime.exe).Path
+          $env:WEX_GRID = (Resolve-Path upstream/docs/research/grid.json).Path
+          python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_real_runtime Runtime.test_retry_in_isolation
