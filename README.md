@@ -1,6 +1,6 @@
 # WEX_Nexus
 
-**已有 Rust 本机只读原型。** 支持合成文件或真实 WEX-SP 的计划状态与进度汇总。SP 模式另支持单计划队列和局部窗口。
+**已有 Rust 本机只读服务与 WEX_1 网页对照原型。** 支持合成文件或真实 WEX-SP 的计划状态与进度汇总。SP 模式另支持单计划队列和局部窗口。
 
 **当前处于设计和接口研究阶段。** 仓库还没有可运行的服务。第一项验证是从独立客户端只读查询 WEX-SP，再把结果交给通用汇总工具。
 
@@ -21,6 +21,14 @@ export NEXUS_OWNER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 export NEXUS_VIEWER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 cargo run --locked
 ```
+
+### 网页对照
+
+在服务所在电脑打开启动时打印的 http://127.0.0.1 随机端口地址。网页资源编入二进制，无需单独启动前端。修改 web/ 后重新构建。可在启动前用本机密码管理器生成两个不同的 32 位以上字母数字令牌，分别设置上述环境变量。若使用示例随机生成方式，可在同一私密终端、启动服务前用 `printenv NEXUS_VIEWER` 查看令牌，请勿分享终端输出。
+
+在页面输入会话令牌。VIEWER 只看第一项，OWNER 可并排查看两项。每张卡片标明来源和读取时间，可单独刷新。各项独立采样，没有跨来源一致性保证。撤权在下次查询时生效，已显示的页面不会收到推送。断开或重新载入页面后需要再次输入令牌。网页不写浏览器存储。请勿在共享电脑保存密码。
+
+### 直接查询
 
 服务打印随机分配的回环地址。保留该进程，在持有查看者令牌的终端将 BASE 设为打印的地址，执行
 `curl -H "Authorization: Bearer $NEXUS_VIEWER" "$BASE/research-status/run-01"`。
@@ -70,3 +78,15 @@ WEX_GRID="$SP/docs/research/grid.json" python3 tests/runtime.py -v
 ```
 
 缺少任一测试变量时真实 CLI 用例会跳过。进程故障与迟到响应替身依赖 POSIX。SQLite 重试记录只存在于隔离测试中，HTTP 服务没有写入口。
+
+
+### 浏览器验收
+
+可选测试依赖 Python Playwright 和 Chromium。安装 `python3 -m pip install playwright` 后，若 PATH 中没有 chromium，再执行 `python3 -m playwright install chromium`。从仓库根目录运行下列命令。
+
+```sh
+WEX_RUNTIME="$SP/wex-server/target/debug/wex-runtime" \
+WEX_GRID="$SP/docs/research/grid.json" python3 tests/web.py -v
+```
+
+无 SP 环境变量时仅运行文件替身用例。真实 CLI 用例在临时目录核对两次开页、刷新和关闭前后的业务文件。
