@@ -237,6 +237,11 @@ class ReadOnly(unittest.TestCase):
                 self.assertEqual(response.status, expected, body)
                 if expected == 409:
                     self.assertEqual(body, b"stale_response")
+                if expected == 200:
+                    self.assertEqual(json.loads(body)["composition"], {
+                        "id": "overview", "revision": revision,
+                        "steps": ["read-counts", "summarize", "describe"],
+                    })
 
             first = discover()
             old = first["overview"]["revision"]
@@ -255,6 +260,27 @@ class ReadOnly(unittest.TestCase):
             restored = publish(changed)
             check(new, 409)
             check(restored["overview"]["revision"], 200)
+
+    def test_unpinned_receipt_and_restart(self):
+        path = "/compositions/brief/run-01"
+        with service(self.root) as address:
+            client = self.client(address)
+            result = self.query(client, path, VIEWER)
+            receipt = result["composition"]
+            definition = self.query(client, "/capabilities", VIEWER)["compositions"]["brief"]
+            self.assertEqual(receipt, dict(id="brief", revision=definition["revision"],
+                                           steps=definition["steps"]))
+            self.assertNotIn("composition", self.query(client, "/progress/run-01", VIEWER))
+        with service(self.root) as address:
+            client = self.client(address)
+            client.request("GET", path, headers={"Authorization": f"Bearer {VIEWER}",
+                           "X-Nexus-Composition-Revision": receipt["revision"]})
+            response = client.getresponse()
+            self.assertEqual(response.status, 409)
+            self.assertEqual(response.read(), b"stale_response")
+            current = self.query(client, path, VIEWER)["composition"]
+            self.assertNotEqual(current["revision"], receipt["revision"])
+            self.assertEqual(current["steps"], receipt["steps"])
 
     def test_named_compositions(self):
         rule = dict(owner=True, viewer=True, generation=1)

@@ -127,7 +127,23 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
     Ok(catalog)
 }
 
+#[derive(Serialize)]
+pub struct Receipt {
+    id: String,
+    revision: String,
+    steps: Vec<Step>,
+}
+
 impl Recipe {
+    // Capture the exact definition held by the validated query, never a fresh lookup.
+    pub fn receipt(&self) -> Receipt {
+        Receipt {
+            id: self.id.clone(),
+            revision: self.revision.clone(),
+            steps: self.steps.clone(),
+        }
+    }
+
     pub fn allowed(&self, actions: &[Operation]) -> bool {
         self.steps
             .iter()

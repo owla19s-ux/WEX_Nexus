@@ -44,6 +44,8 @@ struct Plan {
 
 #[derive(Serialize)]
 struct Observation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    composition: Option<composition::Receipt>,
     actions: Vec<Operation>,
     generation: String,
     provider: Provider,
@@ -355,6 +357,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Observation {
+            composition: recipe.map(composition::Recipe::receipt),
             actions,
             generation,
             run: run.to_owned(),

@@ -259,6 +259,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
         with api.service(self.root, binary, compositions=config, reload=True) as address:
             discovery = self.client(address)
             recipe, progress = self.client(address), self.client(address)
+            brief = self.query(discovery, "/capabilities", api.OWNER)["compositions"]["brief"]
             unchanged = self.client(address)
             path = "/compositions/overview/run-01"
             headers = {"Authorization": f"Bearer {api.OWNER}"}
@@ -283,7 +284,10 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.assertEqual(response.status, 409)
             self.assertEqual(response.read(), b"stale_response")
             response = unchanged.getresponse()
-            self.assertEqual(response.status, 200, response.read())
+            body = response.read()
+            self.assertEqual(response.status, 200, body)
+            self.assertEqual(json.loads(body)["composition"],
+                             dict(id="brief", revision=brief["revision"], steps=brief["steps"]))
             response = progress.getresponse()
             self.assertEqual(response.status, 200, response.read())
             self.query(discovery, path, api.OWNER, 404)
