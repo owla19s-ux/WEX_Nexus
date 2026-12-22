@@ -177,18 +177,73 @@ impl Scope {
         T: Any + Send + Sync,
         F: Fn(&Bindings) -> Result<T, String> + Send + Sync + 'static,
     {
-        let entry = self.entries.get_mut(name).ok_or("unknown service")?;
+        self.replace(name, start, false)
+    }
+
+    /// Prepare the entire active dependent chain before publishing configuration.
+    /// Factories must allow temporary coexistence and release candidates on Drop.
+    /// Previously inactive consumers still follow normal recovery after commit.
+    pub fn update_checked<T, F>(&mut self, name: &str, start: F) -> Result<(), String>
+    where
+        T: Any + Send + Sync,
+        F: Fn(&Bindings) -> Result<T, String> + Send + Sync + 'static,
+    {
+        self.replace(name, start, true)
+    }
+
+    fn replace<T, F>(&mut self, name: &str, start: F, checked: bool) -> Result<(), String>
+    where
+        T: Any + Send + Sync,
+        F: Fn(&Bindings) -> Result<T, String> + Send + Sync + 'static,
+    {
+        let entry = self.entries.get(name).ok_or("unknown service")?;
         let old = entry.active.as_ref().ok_or("inactive service")?;
         if !old.0.value.is::<T>() {
             return Err("incompatible service type".into());
         }
         let dependencies = Bindings(old.0.dependencies.0.clone());
         let value = Box::new(start(&dependencies)?);
-        entry.start = Box::new(move |deps| start(deps).map(|v| Box::new(v) as Value));
-        entry.active = Some(Lease(Arc::new(Instance {
+        let candidate = Lease(Arc::new(Instance {
             value,
             dependencies,
-        })));
+        }));
+        let mut staged = BTreeMap::from([(name.to_owned(), candidate)]);
+        if checked {
+            for key in &self.order {
+                let consumer = &self.entries[key];
+                if consumer.active.is_none()
+                    || !consumer.needs.iter().any(|n| staged.contains_key(n))
+                {
+                    continue;
+                }
+                let bindings = consumer
+                    .needs
+                    .iter()
+                    .map(|n| {
+                        let lease = staged
+                            .get(n)
+                            .cloned()
+                            .or_else(|| self.acquire(n))
+                            .ok_or("inactive dependency")?;
+                        Ok::<_, String>((n.clone(), lease))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let dependencies = Bindings(bindings);
+                let value = (consumer.start)(&dependencies)?;
+                staged.insert(
+                    key.clone(),
+                    Lease(Arc::new(Instance {
+                        value,
+                        dependencies,
+                    })),
+                );
+            }
+        }
+        self.entries.get_mut(name).unwrap().start =
+            Box::new(move |deps| start(deps).map(|v| Box::new(v) as Value));
+        for (key, lease) in staged {
+            self.entries.get_mut(&key).unwrap().active = Some(lease);
+        }
         self.reconcile();
         Ok(())
     }

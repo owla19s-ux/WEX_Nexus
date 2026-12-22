@@ -156,3 +156,57 @@ fn failed_activation_is_scoped_to_its_dependency_instances() {
     assert_eq!(scope.state("output"), Some(State::Ready));
     assert_eq!(attempts.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn checked_update_preserves_live_diamond_on_downstream_rejection() {
+    let mut scope = Scope::default();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    scope.register("base", &[], |_| Ok(1u32)).unwrap();
+    scope
+        .register("config", &["base"], |d| d.get::<u32>("base").copied())
+        .unwrap();
+    let events = log.clone();
+    scope
+        .register("left", &["config"], move |d| {
+            let value = *d.get::<u32>("config")?;
+            Ok((
+                value,
+                Probe(if value == 2 { "rejected" } else { "live" }, events.clone()),
+            ))
+        })
+        .unwrap();
+    scope
+        .register("right", &["config"], |d| d.get::<u32>("config").copied())
+        .unwrap();
+    scope
+        .register("join", &["left", "right", "base"], |d| {
+            let left = d.get::<(u32, Probe)>("left")?.0;
+            let right = *d.get::<u32>("right")?;
+            assert_eq!(left, right);
+            if left == 2 {
+                return Err("rejected config".into());
+            }
+            Ok(left + d.get::<u32>("base")?)
+        })
+        .unwrap();
+    let leases =
+        ["base", "config", "left", "right", "join"].map(|n| (n, scope.acquire(n).unwrap()));
+    assert_eq!(
+        scope.update_checked("config", |_| Ok(2u32)),
+        Err("rejected config".into())
+    );
+    assert_eq!(*log.lock().unwrap(), vec!["rejected"]);
+    for (name, lease) in &leases {
+        assert!(scope.current(name, lease));
+    }
+    // Rebuilding from the original factory must still work after rejection.
+    scope.update("base", |_| Ok(3u32)).unwrap();
+    assert_eq!(scope.acquire("join").unwrap().get::<u32>(), Some(&6));
+    let base = scope.acquire("base").unwrap();
+    let prior = scope.acquire("join").unwrap();
+    scope.update_checked("config", |_| Ok(5u32)).unwrap();
+    assert!(scope.current("base", &base));
+    assert!(!scope.current("join", &prior));
+    assert_eq!(scope.acquire("join").unwrap().get::<u32>(), Some(&8));
+    assert_eq!(prior.get::<u32>(), Some(&6));
+}

@@ -123,7 +123,7 @@ impl Runtime {
         }
         let next = Arc::new(catalog);
         scope
-            .update("recipes", move |_| Ok(next.clone()))
+            .update_checked("recipes", move |_| Ok(next.clone()))
             .map_err(|_| UNAVAILABLE)?;
         Ok(true)
     }
@@ -338,4 +338,34 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
     assert!(call("/compositions/overview/run-01").await.is_ok());
     server.runtime.0.write().unwrap().remove("runs").unwrap();
     assert_eq!(discover().await.err(), Some(UNAVAILABLE));
+}
+
+#[test]
+fn rejected_catalog_keeps_discovery_and_inflight_recipe_current() {
+    let runtime = Runtime::new(
+        vec![],
+        crate::composition::compile(include_bytes!("../compositions.json")).unwrap(),
+    )
+    .unwrap();
+    runtime
+        .0
+        .write()
+        .unwrap()
+        .register("reader", &["workspace"], |deps| {
+            if deps.get::<Workspace>("workspace")?.recipes.is_empty() {
+                return Err("reader requires a recipe".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+    let discovery = runtime.acquire().unwrap();
+    let request = runtime.query(Some("overview")).unwrap();
+    assert_eq!(runtime.publish(Catalog::new()), Err(UNAVAILABLE));
+    assert!(runtime.validate(&discovery).is_ok());
+    assert!(runtime.validate_query(&request).is_ok());
+    assert_eq!(runtime.diagnostics().unwrap()["reader"]["state"], "ready");
+    runtime.0.write().unwrap().remove("reader").unwrap();
+    assert_eq!(runtime.publish(Catalog::new()), Ok(true));
+    assert!(runtime.validate(&discovery).is_err());
+    assert!(runtime.validate_query(&request).is_err());
 }
