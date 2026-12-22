@@ -240,6 +240,51 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(self.query(client, "/capabilities", OWNER)["actions"], ["progress", "read-counts"])
             self.query(client, "/compositions/overview/run-03", OWNER)
 
+    def test_shared_composition_dependencies(self):
+        config = self.root / "recipes.json"
+        access = self.root / "access.json"
+        items = [
+            dict(id="brief", label="brief", steps=[{"use": "alias"}, "describe"]),
+            dict(id="alerts", label="alerts", steps=[{"use": "base"}, "exceptions"]),
+            dict(id="alias", label="alias", steps=[{"use": "base"}]),
+            dict(id="base", label="base", steps=["read-counts", "summarize"]),
+            dict(id="other", label="other", steps=["research-status", "summarize"]),
+        ]
+        config.write_text(json.dumps(items))
+        rule = dict(generation=1, owner=True, viewer=["research-status", "progress"])
+        access.write_text(json.dumps({"run-01": rule, "run-03": rule}))
+        with service(self.root, access=access, compositions=config, reload=True,
+                     runs=self.root / "runs.json") as address:
+            client = self.client(address)
+            path = "/compositions/brief/run-01"
+            visible = self.query(client, "/capabilities", VIEWER)
+            self.assertEqual(list(visible["compositions"]), ["other"])
+            self.query(client, path, VIEWER, 403)
+            before = self.query(client, "/capabilities", OWNER)["compositions"]
+            self.assertEqual(before["brief"]["uses"], ["alias", "base"])
+            for run in ("run-01", "run-03"):
+                brief = self.query(client, "/compositions/brief/" + run, OWNER)
+                alerts = self.query(client, "/compositions/alerts/" + run, OWNER)
+                self.assertEqual(brief["status"]["summary"], alerts["status"]["summary"])
+                self.assertEqual(brief["composition"]["uses"], ["alias", "base"])
+                self.assertEqual(brief["composition"]["steps"], ["read-counts", "summarize", "describe"])
+            items[3]["label"] = "updated"
+            config.write_text(json.dumps(items))
+            deadline = time.monotonic() + 4
+            while True:
+                after = self.query(client, "/capabilities", OWNER)["compositions"]
+                if after["base"]["label"] == "updated":
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            for name in ("base", "alias", "brief", "alerts"):
+                self.assertNotEqual(before[name]["revision"], after[name]["revision"])
+            self.assertEqual(before["other"], after["other"])
+            client.request("GET", path, headers={"Authorization": f"Bearer {OWNER}",
+                           "X-Nexus-Composition-Revision": before["brief"]["revision"]})
+            response = client.getresponse()
+            self.assertEqual(response.status, 409, response.read())
+
     def test_composition_revision_across_reload(self):
         config = self.root / "recipes.json"
         definitions = json.loads(Path("compositions.json").read_bytes())

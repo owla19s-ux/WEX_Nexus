@@ -69,22 +69,42 @@ pub fn available_steps(actions: &[Operation]) -> Vec<Value> {
         .collect()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Instruction {
+    Step(Step),
+    Reference {
+        #[serde(rename = "use")]
+        target: String,
+    },
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Definition {
+    id: String,
+    label: String,
+    steps: Vec<Instruction>,
+}
+
 pub struct Recipe {
-    #[serde(skip)]
     pub(crate) revision: String,
-    #[serde(skip_serializing)]
     pub(crate) id: String,
     label: String,
     pub(crate) steps: Vec<Step>,
+    // Direct target first. Include labels in equality so upstream changes
+    // invalidate dependent revisions without affecting unrelated branches.
+    dependencies: Vec<(String, String)>,
 }
 
 // Publication compares definitions and keeps the previous Arc (and revision)
 // for continuously registered recipes whose content did not change.
 impl PartialEq for Recipe {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.label == other.label && self.steps == other.steps
+        self.id == other.id
+            && self.label == other.label
+            && self.steps == other.steps
+            && self.dependencies == other.dependencies
     }
 }
 
@@ -92,9 +112,9 @@ pub type Catalog = BTreeMap<String, Arc<Recipe>>;
 
 pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
     let invalid = || io::Error::other("invalid or duplicate composition");
-    let definitions: Vec<Recipe> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    let mut catalog = Catalog::new();
-    for mut recipe in definitions {
+    let definitions: Vec<Definition> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let mut indexed = BTreeMap::new();
+    for recipe in definitions {
         let id = &recipe.id;
         if id.is_empty()
             || id.len() > 48
@@ -103,10 +123,48 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
             || recipe.label.trim().is_empty()
             || recipe.label.len() > 120
-            || catalog.contains_key(id)
+            || recipe.steps.is_empty()
+            || recipe.steps.len() > 3
+            || indexed.contains_key(id)
         {
             return Err(invalid());
         }
+        indexed.insert(id.clone(), recipe);
+    }
+    let mut catalog = Catalog::new();
+    for (id, definition) in &indexed {
+        // Every named composition consumes a run, so references can only
+        // occur at the head of a pipeline. Expand once, never dispatch recursively.
+        let mut chain = vec![definition];
+        while let Some(Instruction::Reference { target }) =
+            chain.last().and_then(|d| d.steps.first())
+        {
+            if chain.len() >= 17 || chain.iter().any(|d| d.id == *target) {
+                return Err(invalid());
+            }
+            chain.push(indexed.get(target).ok_or_else(invalid)?);
+        }
+        let mut steps = Vec::new();
+        for item in chain.iter().rev() {
+            for (position, instruction) in item.steps.iter().enumerate() {
+                match instruction {
+                    Instruction::Step(step) => steps.push(*step),
+                    Instruction::Reference { .. } if position == 0 => (),
+                    _ => return Err(invalid()),
+                }
+            }
+        }
+        let mut recipe = Recipe {
+            id: id.clone(),
+            label: definition.label.clone(),
+            steps,
+            revision: String::new(),
+            dependencies: chain
+                .iter()
+                .skip(1)
+                .map(|d| (d.id.clone(), d.label.clone()))
+                .collect(),
+        };
         let mut kind = Kind::Run;
         for step in &recipe.steps {
             let signature = step.signature();
@@ -132,6 +190,8 @@ pub struct Receipt {
     id: String,
     revision: String,
     steps: Vec<Step>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    uses: Vec<String>,
 }
 
 impl Recipe {
@@ -141,6 +201,7 @@ impl Recipe {
             id: self.id.clone(),
             revision: self.revision.clone(),
             steps: self.steps.clone(),
+            uses: self.dependencies.iter().map(|(id, _)| id.clone()).collect(),
         }
     }
 
@@ -151,7 +212,15 @@ impl Recipe {
     }
     pub fn describe(&self) -> Value {
         let signatures: Vec<_> = self.steps.iter().map(|s| s.signature()).collect();
-        json!({"revision":self.revision,"label":self.label,"steps":self.steps,"signatures":signatures})
+        let mut description = json!({"revision":self.revision,"label":self.label,"steps":self.steps,"signatures":signatures});
+        if !self.dependencies.is_empty() {
+            description["uses"] = json!(self
+                .dependencies
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>());
+        }
+        description
     }
 }
 
@@ -187,6 +256,35 @@ pub fn apply(recipe: Option<&Recipe>, reading: Reading, raw: bool) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn references_must_be_bounded_acyclic_and_typed() {
+        let base = json!({"id":"base","label":"base","steps":["read-counts","summarize"]});
+        for steps in [
+            json!([{"use":"missing"}]),
+            json!([{"use":"child"}]),
+            json!([{"use":"base","path":"x"}]),
+            json!([{"use":"base"},"summarize"]),
+            json!(["read-counts",{"use":"base"}]),
+        ] {
+            let config = json!([base,{"id":"child","label":"child","steps":steps}]);
+            assert!(compile(config.to_string().as_bytes()).is_err(), "{config}");
+        }
+        let mut chain = vec![base];
+        for i in 1..=17 {
+            let target = if i == 1 {
+                "base".to_string()
+            } else {
+                format!("c{}", i - 1)
+            };
+            chain.push(json!({"id":format!("c{i}"),"label":"alias","steps":[{"use":target}]}));
+        }
+        assert!(compile(&serde_json::to_vec(&chain).unwrap()).is_err());
+        chain.pop();
+        assert!(compile(&serde_json::to_vec(&chain).unwrap()).is_ok());
+        chain[0]["steps"] = json!([{"use":"c1"}]);
+        assert!(compile(&serde_json::to_vec(&chain).unwrap()).is_err());
+    }
 
     #[test]
     fn invalid_pipelines_are_rejected_at_startup() {
