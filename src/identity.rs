@@ -76,18 +76,18 @@ impl Directory {
 }
 
 #[derive(Default)]
-pub struct Registry(Mutex<HashMap<&'static str, Directory>>);
+pub struct Registry(Mutex<HashMap<String, Directory>>);
 
 impl Registry {
-    pub fn check(&self, run: &'static str, candidate: &Directory) -> Result<(), Error> {
+    pub fn check(&self, run: &str, candidate: &Directory) -> Result<(), Error> {
         let entries = self.0.lock().map_err(|_| UNAVAILABLE)?;
         Self::compare(entries.get(run), candidate)
     }
 
-    pub fn bind(&self, run: &'static str, candidate: Directory) -> Result<(), Error> {
+    pub fn bind(&self, run: &str, candidate: Directory) -> Result<(), Error> {
         let mut entries = self.0.lock().map_err(|_| UNAVAILABLE)?;
         Self::compare(entries.get(run), &candidate)?;
-        entries.insert(run, candidate);
+        entries.insert(run.to_owned(), candidate);
         Ok(())
     }
 

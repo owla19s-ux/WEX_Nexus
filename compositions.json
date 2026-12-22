@@ -1,4 +1,5 @@
 [
+  {"id":"overview","label":"跨来源进度说明","steps":["read-counts","summarize","describe"]},
   {"id":"brief","label":"进度说明","steps":["research-status","summarize","describe"]},
   {"id":"exceptions","label":"失败与中断","steps":["research-status","summarize","exceptions"]}
 ]

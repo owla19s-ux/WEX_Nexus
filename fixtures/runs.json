@@ -1,0 +1,5 @@
+[
+  {"id":"run-01","directory":"a","source":"alpha","owner_only":false,"provider":"fixture"},
+  {"id":"run-02","directory":"b","source":"beta","owner_only":true,"provider":"fixture"},
+  {"id":"run-03","directory":"c","source":"tasks","owner_only":true,"provider":"counts"}
+]

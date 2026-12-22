@@ -1,101 +1,136 @@
-//! Compile trusted local definitions into the supported read-only pipelines.
-//! The HTTP handler authorizes and invokes the source exactly once per request.
-use crate::{progress::Counts, Error, Plan};
+//! Validate a linear read-only data flow at registration, before any source is opened.
+use crate::{source::Reading, Error, Operation};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    io,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, io};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Definition {
-    id: String,
-    label: String,
-    steps: Vec<String>,
-}
-
-#[derive(Clone, Copy)]
-pub enum Output {
-    Summary,
-    Description,
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Step {
+    ResearchStatus,
+    ReadCounts,
+    Summarize,
+    Describe,
     Exceptions,
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Run,
+    Counts,
+    Summary,
+    Description,
+}
+
 #[derive(Serialize)]
+struct Signature {
+    input: Kind,
+    output: Kind,
+    permission: Operation,
+}
+
+impl Step {
+    fn signature(self) -> Signature {
+        use Kind::*;
+        let (input, output, permission) = match self {
+            Self::ResearchStatus => (Run, Counts, Operation::ResearchStatus),
+            Self::ReadCounts => (Run, Counts, Operation::ReadCounts),
+            Self::Summarize => (Counts, Summary, Operation::Progress),
+            Self::Describe | Self::Exceptions => (Summary, Description, Operation::Progress),
+        };
+        Signature {
+            input,
+            output,
+            permission,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Recipe {
-    steps: Vec<String>,
+    #[serde(skip_serializing)]
+    id: String,
     label: String,
-    #[serde(skip)]
-    pub output: Output,
+    steps: Vec<Step>,
 }
 
 pub type Catalog = BTreeMap<String, Recipe>;
 
 pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
     let invalid = || io::Error::other("invalid or duplicate composition");
-    let definitions: Vec<Definition> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let definitions: Vec<Recipe> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let mut catalog = Catalog::new();
-    for Definition { id, label, steps } in definitions {
+    for recipe in definitions {
+        let id = &recipe.id;
         if id.is_empty()
             || id.len() > 48
             || !id
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            || label.trim().is_empty()
-            || label.len() > 120
-            || catalog.contains_key(&id)
+            || recipe.label.trim().is_empty()
+            || recipe.label.len() > 120
+            || catalog.contains_key(id)
         {
             return Err(invalid());
         }
-        let names: Vec<_> = steps.iter().map(String::as_str).collect();
-        let output = match names.as_slice() {
-            ["research-status", "summarize"] => Output::Summary,
-            ["research-status", "summarize", "describe"] => Output::Description,
-            ["research-status", "summarize", "exceptions"] => Output::Exceptions,
-            _ => return Err(invalid()),
-        };
-        catalog.insert(
-            id,
-            Recipe {
-                label,
-                output,
-                steps,
-            },
-        );
+        let mut kind = Kind::Run;
+        for step in &recipe.steps {
+            let signature = step.signature();
+            if kind != signature.input {
+                return Err(invalid());
+            }
+            kind = signature.output;
+        }
+        if !matches!(kind, Kind::Summary | Kind::Description) {
+            return Err(invalid());
+        }
+        catalog.insert(recipe.id.clone(), recipe);
     }
     Ok(catalog)
 }
 
-impl Output {
-    pub fn apply(self, plan: Plan) -> Result<Value, Error> {
-        let counts = Counts {
-            total: plan.total,
-            completed: plan.completed,
-            failed: plan.failed,
-            interrupted: plan.interrupted,
-        };
-        let summary = counts
-            .summarize()
-            .ok_or((StatusCode::BAD_GATEWAY, "invalid_counts"))?;
-        let read_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "clock_error"))?
-            .as_millis();
-        let message = match self {
-            Self::Summary => None,
-            Self::Description => Some(summary.describe()),
-            Self::Exceptions => Some(summary.exceptions()),
-        };
-        let mut result = json!({"source":plan.source,"read_at_ms":read_at,"finished":plan.finished,"summary":summary});
-        if let Some(text) = message {
-            result["description"] = text.into();
-        }
-        Ok(result)
+impl Recipe {
+    pub fn allowed(&self, actions: &[Operation]) -> bool {
+        self.steps
+            .iter()
+            .all(|s| actions.contains(&s.signature().permission))
     }
+    pub fn describe(&self) -> Value {
+        let signatures: Vec<_> = self.steps.iter().map(|s| s.signature()).collect();
+        json!({"label":self.label,"steps":self.steps,"signatures":signatures})
+    }
+}
+
+// The authorized adapter has already executed the first step exactly once.
+pub fn apply(recipe: Option<&Recipe>, reading: Reading, raw: bool) -> Result<Value, Error> {
+    let mut result = json!({"source":reading.source,"scope":reading.scope,"read_at_ms":reading.read_at_ms,"finished":reading.finished});
+    if raw {
+        result["counts"] = json!(reading.counts);
+        return Ok(result);
+    }
+    let transforms = recipe.map_or(&[Step::Summarize][..], |r| &r.steps[1..]);
+    let invalid = (StatusCode::BAD_GATEWAY, "invalid_counts");
+    let mut counts = Some(reading.counts);
+    let mut summary = None;
+    for step in transforms {
+        match step {
+            Step::Summarize => {
+                summary = Some(counts.take().and_then(|c| c.summarize()).ok_or(invalid)?)
+            }
+            Step::Describe => {
+                result["description"] = summary.as_ref().ok_or(invalid)?.describe().into()
+            }
+            Step::Exceptions => {
+                result["description"] = summary.as_ref().ok_or(invalid)?.exceptions().into()
+            }
+            _ => return Err(invalid),
+        }
+    }
+    result["summary"] = json!(summary.ok_or(invalid)?);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -105,6 +140,9 @@ mod tests {
     #[test]
     fn invalid_pipelines_are_rejected_at_startup() {
         for steps in [
+            vec!["read-counts", "summarize", "summarize"],
+            vec!["read-counts", "summarize", "read-counts"],
+            vec!["read-counts", "summarize", "describe", "exceptions"],
             vec!["research-window", "summarize"],
             vec!["research-status", "describe"],
             vec!["research-local-step", "summarize"],

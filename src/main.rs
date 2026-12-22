@@ -1,3 +1,5 @@
+mod source;
+use source::{Provider, Run};
 mod composition;
 mod identity;
 mod progress;
@@ -19,7 +21,7 @@ use tokio::net::TcpListener;
 struct Server {
     recipes: std::sync::Arc<composition::Catalog>,
     registry: std::sync::Arc<identity::Registry>,
-    root: PathBuf,
+    runs: std::sync::Arc<Vec<Run>>,
     binary: Option<PathBuf>,
     access: Option<PathBuf>,
     owner: String,
@@ -42,8 +44,8 @@ struct Plan {
 struct Observation {
     actions: Vec<Operation>,
     generation: String,
-    provider: &'static str,
-    run: &'static str,
+    provider: Provider,
+    run: String,
     status: Value,
 }
 
@@ -67,6 +69,7 @@ enum Operation {
     ResearchStatus,
     ResearchWindow,
     ResearchQueueStatus,
+    ReadCounts,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -77,17 +80,20 @@ enum Permissions {
 }
 
 impl Permissions {
-    fn permits(&self, operation: Operation) -> bool {
+    fn permits(&self, operation: Operation, provider: Provider) -> bool {
+        use Operation::*;
         match self {
             Self::All(enabled) => *enabled,
             Self::Only(list) => {
-                // Progress reads the plan, and the queue embeds its status.
-                let needs_plan = matches!(
-                    operation,
-                    Operation::Progress | Operation::ResearchQueueStatus
-                );
-                list.contains(&operation)
-                    && (!needs_plan || list.contains(&Operation::ResearchStatus))
+                let read = list.contains(&ReadCounts)
+                    || (provider != Provider::Counts && list.contains(&ResearchStatus));
+                match operation {
+                    Progress => list.contains(&Progress) && read,
+                    ResearchQueueStatus => {
+                        list.contains(&operation) && list.contains(&ResearchStatus)
+                    }
+                    _ => list.contains(&operation),
+                }
             }
         }
     }
@@ -97,28 +103,6 @@ impl Permissions {
 fn explicit_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
 }
-
-struct Run {
-    id: &'static str,
-    folder: &'static str,
-    source: &'static str,
-    owner_only: bool,
-}
-
-const RUNS: [Run; 2] = [
-    Run {
-        id: "run-01",
-        folder: "a",
-        source: "alpha",
-        owner_only: false,
-    },
-    Run {
-        id: "run-02",
-        folder: "b",
-        source: "beta",
-        owner_only: true,
-    },
-];
 
 type Grants = std::collections::HashMap<String, Grant>;
 
@@ -156,35 +140,21 @@ async fn grants(server: &Server) -> Result<Option<Grants>, Error> {
     Ok(Some(rules))
 }
 
-fn supported(server: &Server) -> &'static [Operation] {
-    use Operation::*;
-    if server.binary.is_some() {
-        &[
-            Progress,
-            ResearchStatus,
-            ResearchWindow,
-            ResearchQueueStatus,
-        ]
-    } else {
-        &[Progress, ResearchStatus]
-    }
-}
-
-fn permitted(server: &Server, run: &Run, owner: bool, policy: Option<&Grants>) -> Vec<Operation> {
+fn permitted(run: &Run, owner: bool, policy: Option<&Grants>) -> Vec<Operation> {
     if run.owner_only && !owner {
         return vec![];
     }
     let Some(rules) = policy else {
-        return supported(server).to_vec();
+        return run.supported().to_vec();
     };
-    let Some(rule) = rules.get(run.id) else {
+    let Some(rule) = rules.get(&run.id) else {
         return vec![];
     };
     let permissions = if owner { &rule.owner } else { &rule.viewer };
-    supported(server)
+    run.supported()
         .iter()
         .copied()
-        .filter(|op| permissions.permits(*op))
+        .filter(|op| permissions.permits(*op, run.provider))
         .collect()
 }
 
@@ -195,21 +165,11 @@ async fn grant(
     operation: Operation,
 ) -> Result<(Option<Grant>, Vec<Operation>), Error> {
     let policy = grants(server).await?;
-    let actions = permitted(server, run, owner, policy.as_ref());
+    let actions = permitted(run, owner, policy.as_ref());
     if !actions.contains(&operation) {
         return Err((StatusCode::FORBIDDEN, "denied"));
     }
-    Ok((policy.and_then(|mut rules| rules.remove(run.id)), actions))
-}
-
-async fn read_fixture(dir: &std::path::Path, source: &str) -> Result<Value, Error> {
-    let bytes = tokio::fs::read(dir.join("layout.json"))
-        .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable"))?;
-    let invalid = (StatusCode::BAD_GATEWAY, "invalid_status");
-    let p: Plan = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-    p.validate(source)?;
-    serde_json::to_value(p).map_err(|_| invalid)
+    Ok((policy.and_then(|mut rules| rules.remove(&run.id)), actions))
 }
 
 fn authenticate(server: &Server, headers: &HeaderMap, uri: &Uri) -> Result<bool, Error> {
@@ -235,29 +195,41 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     let owner = authenticate(&server, &headers, &uri)?;
     let policy = grants(&server).await?;
     let mut by_run = std::collections::BTreeMap::new();
-    for run in &RUNS {
-        let actions = permitted(&server, run, owner, policy.as_ref());
-        if !actions.is_empty() {
-            by_run.insert(run.id, actions);
+    let mut recipes = std::collections::BTreeMap::new();
+    let mut providers = std::collections::BTreeMap::new();
+    let mut recipes_by_run = std::collections::BTreeMap::new();
+    for run in server.runs.iter() {
+        let actions = permitted(run, owner, policy.as_ref());
+        if actions.is_empty() {
+            continue;
         }
+        let mut names = vec![];
+        for (name, recipe) in server.recipes.iter() {
+            if recipe.allowed(&actions) {
+                names.push(name);
+                recipes.entry(name).or_insert_with(|| recipe.describe());
+            }
+        }
+        providers.insert(&run.id, run.provider);
+        recipes_by_run.insert(&run.id, names);
+        by_run.insert(&run.id, actions);
     }
     let runs: Vec<_> = by_run.keys().collect();
-    let actions: Vec<_> = supported(&server)
-        .iter()
-        .filter(|op| by_run.values().any(|list| list.contains(op)))
-        .collect();
-    let recipes = if by_run
-        .values()
-        .any(|list| list.contains(&Operation::Progress))
-    {
-        serde_json::json!(&*server.recipes)
-    } else {
-        serde_json::json!({})
-    };
+    use Operation::*;
+    let actions: Vec<_> = [
+        Progress,
+        ResearchStatus,
+        ResearchWindow,
+        ResearchQueueStatus,
+        ReadCounts,
+    ]
+    .into_iter()
+    .filter(|op| by_run.values().any(|list| list.contains(op)))
+    .collect();
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(
-            serde_json::json!({"runs":runs,"actions":actions,"actions_by_run":by_run,"compositions":recipes}),
+            serde_json::json!({"runs":runs,"actions":actions,"actions_by_run":by_run,"compositions":recipes,"providers":providers,"compositions_by_run":recipes_by_run}),
         ),
     ))
 }
@@ -269,6 +241,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
     let (operation, action, reference) = match parts.as_slice() {
         ["", "compositions", _, r] => (Operation::Progress, Action::Status, *r),
+        ["", "read-counts", r] => (Operation::ReadCounts, Action::Status, *r),
         ["", "progress", r] => (Operation::Progress, Action::Status, *r),
         ["", "research-status", r] => (Operation::ResearchStatus, Action::Status, *r),
         ["", "research-queue-status", r] => (Operation::ResearchQueueStatus, Action::Queue, *r),
@@ -279,21 +252,28 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         ),
         _ => return Err(unknown),
     };
-    let entry = RUNS.iter().find(|r| r.id == reference).ok_or(unknown)?;
-    let (run, directory, source) = (entry.id, entry.folder, entry.source);
-    if !supported(&server).contains(&operation) {
+    let entry = server
+        .runs
+        .iter()
+        .find(|r| r.id == reference)
+        .ok_or(unknown)?;
+    let run = entry.id.as_str();
+    if !entry.supported().contains(&operation) {
         return Err(unknown);
     }
     let (initial, actions) = grant(&server, entry, owner, operation).await?;
-    let output = match parts.as_slice() {
+    let recipe = match parts.as_slice() {
         ["", "compositions", name, _] => {
-            server
+            let recipe = server
                 .recipes
                 .get(*name)
-                .ok_or((StatusCode::NOT_FOUND, "unknown_composition"))?
-                .output
+                .ok_or((StatusCode::NOT_FOUND, "unknown_composition"))?;
+            if !recipe.allowed(&actions) {
+                return Err((StatusCode::FORBIDDEN, "denied"));
+            }
+            Some(recipe)
         }
-        _ => composition::Output::Summary,
+        _ => None,
     };
     // Keep u64 generations opaque to clients with floating-point JSON numbers.
     let generation = initial
@@ -308,7 +288,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     let dir = match initial.as_ref().and_then(|g| g.directory.as_ref()) {
         Some(path) if path.is_absolute() => path.clone(),
         Some(_) => return Err((StatusCode::SERVICE_UNAVAILABLE, "access_unavailable")),
-        None => server.root.join(directory),
+        None => entry.directory.clone(),
     };
     let binding =
         identity::Directory::open(dir.clone(), initial.as_ref().map_or(0, |g| g.generation))
@@ -317,13 +297,14 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         binding.check_id(expected)?;
     }
     server.registry.check(run, &binding)?;
-    let result = if let Some(binary) = &server.binary {
-        sp::query(binary, &dir, source, action).await
-    } else {
-        if !matches!(action, Action::Status) {
-            return Err(unknown);
+    let binary = server.binary.as_deref();
+    let result = match operation {
+        Operation::Progress | Operation::ReadCounts => {
+            entry.read_counts(binary, &dir).await.and_then(|reading| {
+                composition::apply(recipe, reading, operation == Operation::ReadCounts)
+            })
         }
-        read_fixture(&dir, source).await
+        _ => entry.query(binary, &dir, action).await,
     };
     let identity_result = binding.verify().await;
     // An upstream failure must not mask a revocation during the query.
@@ -331,25 +312,16 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         return Err((StatusCode::CONFLICT, "stale_response"));
     }
     identity_result?;
-    let mut plan = result?;
+    let plan = result?;
     server.registry.bind(run, binding)?;
-    if operation == Operation::Progress {
-        let p: Plan = serde_json::from_value(plan)
-            .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
-        plan = output.apply(p)?;
-    }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Observation {
             actions,
             generation,
-            run,
+            run: run.to_owned(),
             status: plan,
-            provider: if server.binary.is_some() {
-                "wex-sp"
-            } else {
-                "fixture"
-            },
+            provider: entry.provider,
         }),
     ))
 }
@@ -405,14 +377,19 @@ async fn main() -> std::io::Result<()> {
         Some(path) => composition::compile(&std::fs::read(path)?)?,
         None => composition::compile(include_bytes!("../compositions.json"))?,
     };
+    let runs = source::load(
+        env::var_os("NEXUS_FIXTURES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "fixtures".into()),
+        binary.as_deref(),
+        env::var_os("NEXUS_RUNS").map(PathBuf::from),
+    )?;
     let server = Server {
         recipes: recipes.into(),
         registry: Default::default(),
         binary,
         access: env::var_os("NEXUS_ACCESS").map(PathBuf::from),
-        root: env::var_os("NEXUS_FIXTURES")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "fixtures".into()),
+        runs: runs.into(),
         owner: session("NEXUS_OWNER"),
         viewer: session("NEXUS_VIEWER"),
     };
@@ -420,6 +397,7 @@ async fn main() -> std::io::Result<()> {
     let app = Router::new()
         .route("/capabilities", get(capabilities))
         .route("/compositions/{name}/{run}", get(status))
+        .route("/read-counts/{run}", get(status))
         .route("/progress/{run}", get(status))
         .route("/research-status/{run}", get(status))
         .route("/research-queue-status/{run}", get(status))

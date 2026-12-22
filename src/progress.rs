@@ -18,6 +18,10 @@ pub struct Summary {
 }
 
 impl Counts {
+    pub fn valid(&self) -> bool {
+        u128::from(self.completed) + u128::from(self.failed) + u128::from(self.interrupted)
+            <= u128::from(self.total)
+    }
     pub fn summarize(self) -> Option<Summary> {
         let remaining = self
             .total

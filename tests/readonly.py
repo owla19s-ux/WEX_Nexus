@@ -20,11 +20,14 @@ def directory_id(path):
 
 
 @contextmanager
-def service(root, runtime=None, access=None, compositions=None):
+def service(root, runtime=None, access=None, compositions=None, runs=None):
     env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(root))
     env.pop("NEXUS_SP_BIN", None)
     env.pop("NEXUS_ACCESS", None)
     env.pop("NEXUS_COMPOSITIONS", None)
+    env.pop("NEXUS_RUNS", None)
+    if runs:
+        env["NEXUS_RUNS"] = str(runs)
     if compositions:
         env["NEXUS_COMPOSITIONS"] = str(compositions)
     if access:
@@ -67,6 +70,61 @@ class ReadOnly(unittest.TestCase):
             return json.loads(body)
         self.assertNotIn(str(self.root).encode(), body)
         return body
+
+    def test_invalid_registry(self):
+        registry = self.root / "runs.json"
+        first = json.loads(registry.read_text())[0]
+        for invalid in [[first, first], [dict(first, directory="../secret")],
+                        [dict(first, provider="command")], [dict(first, id="run-02")]]:
+            registry.write_text(json.dumps(invalid))
+            env = dict(os.environ, NEXUS_RUNS=str(registry), NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER)
+            result = subprocess.run([BINARY], env=env, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stdout)
+
+    def test_independent_population(self):
+        registry = self.root / "runs.json"
+        path = self.root / "c/counts.json"
+        doc = json.loads(path.read_text())
+        with service(self.root, runs=registry) as address:
+            client = self.client(address)
+            raw = self.query(client, "/read-counts/run-03", OWNER)["status"]
+            self.assertIsNone(raw["finished"])
+            self.assertEqual(raw["counts"], doc["counts"])
+            self.assertEqual(raw["scope"], "whole")
+            self.assertGreater(raw["read_at_ms"], 0)
+            self.query(client, "/research-status/run-03", OWNER, 404)
+            self.query(client, "/read-counts/run-03", VIEWER, 403)
+            self.query(client, "/compositions/brief/run-03", OWNER, 403)
+            for bad in [dict(doc, scope="window"), dict(doc, counts={"total": 4}),
+                        dict(doc, counts=dict(doc["counts"], failed=-1)),
+                        dict(doc, counts=dict(doc["counts"], total=3))]:
+                path.write_text(json.dumps(bad))
+                for route in ["read-counts", "progress", "compositions/overview"]:
+                    self.query(client, "/" + route + "/run-03", OWNER, 502)
+            path.write_bytes(b" " * 65537)
+            self.assertEqual(self.query(client, "/read-counts/run-03", OWNER, 502), b"output_limit")
+            path.write_text(json.dumps(dict(doc, source="other")))
+            self.query(client, "/progress/run-03", OWNER, 409)
+
+    def test_cross_provider_permissions(self):
+        registry = self.root / "runs.json"
+        access = self.root / "access.json"
+        rule = dict(generation=1, owner=["read-counts", "progress"], viewer=False)
+        access.write_text(json.dumps({"run-01": rule, "run-03": rule}))
+        with service(self.root, access=access, runs=registry) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities", OWNER)
+            self.assertEqual(catalog["providers"], {"run-01": "fixture", "run-03": "counts"})
+            self.assertEqual(catalog["compositions_by_run"], {"run-01": ["overview"], "run-03": ["overview"]})
+            self.query(client, A, OWNER, 403)
+            self.query(client, "/compositions/brief/run-01", OWNER, 403)
+            base = "/compositions/overview/"
+            self.query(client, base + "run-01", OWNER)
+            self.query(client, base + "run-03", OWNER)
+            access.write_text(json.dumps({"run-03": rule}))
+            self.query(client, base + "run-01", OWNER, 403)
+            self.query(client, base + "run-03", OWNER)
 
     def test_named_compositions(self):
         rule = dict(owner=True, viewer=True, generation=1)
@@ -113,7 +171,7 @@ class ReadOnly(unittest.TestCase):
             self.query(client, path, OWNER, 405, "POST")
             viewer = self.query(client, path, VIEWER)
             self.assertEqual(viewer["runs"], ["run-01"])
-            self.assertEqual(viewer["actions"], ["progress", "research-status"])
+            self.assertEqual(viewer["actions"], ["progress", "research-status", "read-counts"])
             self.assertEqual(viewer["actions_by_run"], {"run-01": viewer["actions"]})
             self.assertEqual(self.query(client, path, OWNER)["runs"], ["run-01", "run-02"])
             access.write_text("{}")
@@ -124,7 +182,7 @@ class ReadOnly(unittest.TestCase):
         with service(self.root, self.root / "missing-runtime") as address:
             catalog = self.query(self.client(address), path, VIEWER)
             self.assertEqual(catalog["actions"], ["progress", "research-status",
-                                                  "research-window", "research-queue-status"])
+                                                  "research-window", "research-queue-status", "read-counts"])
 
     def test_duplicate_access_rules_fail_closed(self):
         access = self.root / "access.json"
