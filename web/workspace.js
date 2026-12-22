@@ -1,0 +1,107 @@
+"use strict";
+const $ = selector => document.querySelector(selector);
+const form = $("form");
+const input = $("#token");
+const cards = ["run-01", "run-02"].map(run => {
+  const element = $("template").content.firstElementChild.cloneNode(true);
+  const find = selector => element.querySelector(selector);
+  find("h2").textContent = run;
+  const card = {run, find};
+  find("button").onclick = () => read(card);
+  $("section").append(element);
+  return card;
+});
+let token = "";
+
+function reset(card, message, error = false) {
+  card.request?.abort();
+  card.request = null;
+  const {find} = card;
+  find(".details").hidden = true;
+  for (const selector of ["b", ".archive", "svg", "dl", "footer"]) {
+    find(selector).replaceChildren();
+  }
+  find(".note").textContent = message;
+  find(".note").classList.toggle("error", error);
+  find("button").disabled = !token;
+}
+
+function disconnect(message) {
+  token = "";
+  input.value = "";
+  form.hidden = false;
+  $("#actions").hidden = true;
+  $("#message").textContent = message;
+  cards.forEach(card => reset(card, "等待连接"));
+}
+
+function render({find}, status, provider) {
+  const {summary, source, read_at_ms, finished} = status;
+  const labels = ["成功", "失败", "中断", "尚无终态"];
+  const counts = [summary.completed, summary.failed, summary.interrupted, summary.without_terminal_state];
+  if (![...counts, summary.total].every(n => Number.isSafeInteger(n) && n >= 0)
+      || counts.reduce((a,b) => a+b) !== summary.total) throw Error("counts");
+  find(".note").textContent = (provider === "wex-sp" ? "WEX-SP" : "合成文件") + "　/　" + source + "　/　layout";
+  find("b").textContent = summary.completed + " / " + summary.total;
+  find(".archive").textContent = finished ? "已归档" : "尚未归档完";
+  let x = 0;
+  counts.forEach((count, i) => {
+    const width = summary.total ? count * 100 / summary.total : 0;
+    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    rect.setAttribute("x", x);
+    rect.setAttribute("width", width);
+    rect.setAttribute("height", 3);
+    find("svg").append(rect);
+    x += width;
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = labels[i];
+    dd.textContent = count;
+    find("dl").append(dt, dd);
+  });
+  find("footer").textContent = "读取于 " + new Date(read_at_ms).toLocaleString("zh-CN");
+  find(".details").hidden = false;
+}
+
+async function read(card) {
+  if (!token) return;
+  reset(card, "正在读取…");
+  const controller = new AbortController();
+  card.request = controller;
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch("/progress/" + card.run, {
+      headers: {Authorization: "Bearer " + token},
+      signal: controller.signal, cache: "no-store", redirect: "error"
+    });
+    if (card.request !== controller) return;
+    if (response.status === 401) return disconnect("会话无效，请重新输入令牌。");
+    if (!response.ok) {
+      const errors = {403:"无权查看此运行",409:"来源或授权已变化，请重新核对",
+        502:"上游结果无效",503:"来源或授权服务不可用",504:"查询超时"};
+      return reset(card, errors[response.status] || "查询失败", true);
+    }
+    const data = await response.json();
+    if (card.request !== controller) return;
+    if (data.run !== card.run) return reset(card, "运行引用不符", true);
+    render(card, data.status, data.provider);
+  } catch {
+    if (card.request === controller) reset(card, "读取失败，请检查连接和数据后刷新", true);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function refresh() { cards.forEach(read); }
+form.onsubmit = event => {
+  event.preventDefault();
+  token = input.value;
+  input.value = "";
+  form.hidden = true;
+  $("#actions").hidden = false;
+  $("#message").textContent = "手动刷新 · 各来源独立读取";
+  refresh();
+};
+$("#refresh").onclick = refresh;
+$("#leave").onclick = () => disconnect("已断开，页面数据已清除。");
+window.addEventListener("pagehide", () => disconnect("请重新连接。"));

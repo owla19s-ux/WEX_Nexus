@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>运行对照 · WEX Nexus</title>
+<link rel="stylesheet" href="/workspace.css">
+<script defer src="/workspace.js"></script>
+</head>
+<body>
+<header><div class="wrap"><strong><span aria-hidden="true">◩</span> WEX Nexus</strong><span>WEX_1　/　本机只读</span></div></header>
+<main class="wrap">
+<p class="label">WORKSPACE　 /　 01</p>
+<h1>运行对照</h1>
+<p>比较两个来源的计划进度。刷新仅读取当前记录，不会推进任务。</p>
+<form autocomplete="off">
+<label for="token">本机会话令牌</label>
+<input id="token" type="password" autocomplete="off" required pattern="[A-Za-z0-9]{32,}" placeholder="输入令牌以读取进度">
+<button>连接并读取</button>
+</form>
+<div id="actions" hidden><button id="refresh">刷新全部</button><button class="light" id="leave">断开会话</button></div>
+<p id="message" role="status">令牌仅在本页内存中使用。</p>
+<section aria-label="计划进度"></section>
+<template>
+<article>
+<div class="row"><h2></h2><button class="light" disabled>刷新</button></div>
+<p class="note" role="status">等待连接</p>
+<div class="details" hidden>
+<div class="row"><div><b></b> 成功</div><span class="archive"></span></div>
+<svg viewBox="0 0 100 3" preserveAspectRatio="none" aria-hidden="true"></svg>
+<dl></dl>
+<footer></footer>
+</div>
+</article>
+</template>
+</main>
+</body>
+</html>

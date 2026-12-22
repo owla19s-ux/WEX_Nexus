@@ -1,0 +1,108 @@
+"""Run from the repository root after cargo build."""
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+import readonly as api
+import runtime
+
+
+class Workspace(unittest.TestCase):
+    def test_compare(self):
+        with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:
+            root = shutil.copytree("fixtures", Path(folder) / "fixtures")
+            access = Path(folder) / "access.json"
+            grant = dict(generation=1, owner=True, viewer=True)
+            access.write_text(json.dumps({"run-01": grant, "run-02": grant}))
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            with api.service(root, access=access) as address:
+                page = browser.new_page()
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                response = page.goto("http://" + address)
+                self.assertIn("frame-ancestors 'none'", response.headers["content-security-policy"])
+                first, second = page.locator("article").all()
+                token = page.locator("#token")
+
+                def login(value):
+                    token.fill(value)
+                    token.press("Enter")
+
+                login("x" * 32)
+                expect(page.locator("#message")).to_contain_text("会话无效")
+                login(api.OWNER)
+                expect(first.locator(".note")).to_contain_text("合成文件")
+                expect(first.locator("b")).to_have_text("3 / 4")
+                expect(second.locator("b")).to_have_text("2 / 4")
+                expect(second.locator("dd")).to_have_text(["2", "1", "1", "0"])
+                expect(second.locator(".archive")).to_have_text("已归档")
+                self.assertNotIn(api.OWNER, page.content() + page.url)
+                self.assertEqual(page.evaluate("localStorage.length + sessionStorage.length"), 0)
+                self.assertEqual(first.bounding_box()["y"], second.bounding_box()["y"])
+                page.set_viewport_size({"width": 360, "height": 800})
+                self.assertGreater(second.bounding_box()["y"], first.bounding_box()["y"])
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+
+                saved = (root / "b").rename(root / "offline")
+                page.locator("#refresh").click()
+                expect(second).to_contain_text("不可用")
+                expect(second.locator("b")).to_be_empty()
+                expect(first.locator("b")).to_have_text("3 / 4")
+                saved.rename(root / "b")
+                second.locator("button").click()
+                expect(second.locator("b")).to_have_text("2 / 4")
+
+                access.write_text(json.dumps({"run-01": grant}))
+                page.locator("#refresh").click()
+                expect(second).to_contain_text("无权")
+                expect(second.locator("dl")).to_be_empty()
+                page.locator("#leave").click()
+                expect(first.locator("dl")).to_be_empty()
+                expect(token).to_have_value("")
+                access.write_text(json.dumps({"run-01": grant, "run-02": grant}))
+                login(api.VIEWER)
+                expect(first.locator("b")).to_have_text("3 / 4")
+                expect(second).to_contain_text("无权")
+                page.reload()
+                expect(token).to_have_value("")
+                expect(first).to_contain_text("等待连接")
+                self.assertEqual(errors, [])
+            browser.close()
+
+
+@unittest.skipUnless(runtime.RUNTIME and runtime.GRID, "set WEX_RUNTIME and WEX_GRID")
+class LiveWorkspace(unittest.TestCase):
+    setUp = api.ReadOnly.setUp
+    register = runtime.Runtime.register
+    prepare = runtime.Runtime.prepare
+
+    def test_sp_reconnect(self):
+        sp, grid = self.prepare()
+        for folder in ("a", "b"):
+            sp(folder, "research-create", "layout", data=grid)
+        sp("a", "research-local-step", "layout", "128")
+        before, _ = runtime.snapshot(self.root)
+        with api.service(self.root, runtime.RUNTIME) as address, sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            for _ in range(2):
+                page = browser.new_page()
+                page.goto("http://" + address)
+                page.locator("#token").fill(api.OWNER)
+                page.locator("form button").click()
+                expect(page.locator("article b")).to_have_text(["3 / 4", "0 / 4"])
+                expect(page.locator(".note").first).to_contain_text("WEX-SP")
+                with page.expect_response("**/progress/run-01"):
+                    page.locator("#refresh").click()
+                expect(page.locator("article b")).to_have_text(["3 / 4", "0 / 4"])
+                page.close()
+            browser.close()
+        after, _ = runtime.snapshot(self.root)
+        self.assertEqual(before, after)
+
+
+if __name__ == "__main__":
+    unittest.main()

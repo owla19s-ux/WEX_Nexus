@@ -1,5 +1,6 @@
 mod progress;
 mod sp;
+mod web;
 use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode, Uri},
@@ -35,6 +36,7 @@ struct Plan {
 
 #[derive(Serialize)]
 struct Observation {
+    provider: &'static str,
     run: &'static str,
     status: Value,
 }
@@ -139,7 +141,15 @@ async fn status(
     }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(Observation { run, status: plan }),
+        Json(Observation {
+            run,
+            status: plan,
+            provider: if server.binary.is_some() {
+                "wex-sp"
+            } else {
+                "fixture"
+            },
+        }),
     ))
 }
 
@@ -188,7 +198,8 @@ async fn main() -> std::io::Result<()> {
         .route("/research-status/{run}", get(status))
         .route("/research-queue-status/{run}", get(status))
         .route("/research-window/{run}/{index}", get(status))
-        .with_state(server);
+        .with_state(server)
+        .merge(web::routes());
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     println!("http://{}", listener.local_addr()?);
     axum::serve(listener, app).await

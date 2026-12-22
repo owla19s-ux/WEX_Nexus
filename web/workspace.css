@@ -1,0 +1,45 @@
+* { box-sizing:border-box }
+body { margin:0; background:#f4f5ef; color:#192e2a; font:16px/1.6 system-ui,sans-serif }
+.wrap { width:min(1080px,92%); margin:auto }
+header { background:#143d35; color:white; font-size:14px }
+header .wrap,.row,form,#actions { display:flex; align-items:center; gap:14px; flex-wrap:wrap }
+header .wrap,.row { justify-content:space-between }
+header .wrap { padding:18px 0 }
+strong { font-size:21px }
+strong span { color:#c4ed84 }
+.label,footer,#message { font:14px/1.6 monospace; color:#51685e }
+.label { margin:52px 0 8px; letter-spacing:2px }
+h1,h2,p,dl { margin:0 }
+h1 { font-size:clamp(32px,5vw,48px); letter-spacing:-1px }
+form,#actions { margin:32px 0 10px }
+input,button { font:inherit; padding:10px 16px; border:1px solid #bac8c0; border-radius:7px }
+input { width:min(100%,380px); min-width:0 }
+button { cursor:pointer; background:#146452; color:white; border-color:transparent; font-weight:600 }
+button:hover { background:#104b40 }
+.light { color:#146452; background:transparent; border-color:#cad7cf }
+.light:hover { background:#edf4ef }
+button:disabled { opacity:.45; cursor:default }
+section { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px; margin:30px 0 }
+article { background:white; border:1px solid #d9e1d9; border-radius:14px; padding:clamp(18px,3vw,32px) }
+h2 { font:600 19px monospace }
+article button { padding:6px 14px; font-size:14px }
+.note { margin:14px 0; color:#52645b }
+.error { color:#9b3827 }
+b { font-size:36px; font-variant-numeric:tabular-nums }
+.archive { font-size:14px; color:#42554b }
+svg { width:100%; height:14px; background:#e7eae5; border-radius:4px; margin:10px 0 16px }
+dl { display:grid; grid-template-columns:1fr auto; gap:9px }
+dt::before { content:""; display:inline-block; width:10px; height:10px; margin-right:10px; border-radius:2px; background:var(--tone) }
+dt:nth-of-type(1),rect:nth-child(1) { --tone:#147661 }
+dt:nth-of-type(2),rect:nth-child(2) { --tone:#bc493c }
+dt:nth-of-type(3),rect:nth-child(3) { --tone:#d99126 }
+dt:nth-of-type(4),rect:nth-child(4) { --tone:#ced8d4 }
+rect { fill:var(--tone) }
+dd { margin:0; font-weight:600 }
+footer { margin-top:22px; border-top:1px solid #e1e6df; padding-top:14px }
+[hidden] { display:none!important }
+@media(max-width:740px) {
+ section { grid-template-columns:1fr }
+ .label { margin-top:28px }
+ input { width:100% }
+}
