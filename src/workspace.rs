@@ -326,7 +326,15 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
         .unwrap()
         .register("recipes", &[], |_| Ok(Arc::new(catalog())))
         .unwrap();
-    assert_eq!(discover().await.unwrap().1 .0, before);
+    let restored = discover().await.unwrap().1 .0;
+    assert_eq!(
+        restored["compositions_by_run"],
+        before["compositions_by_run"]
+    );
+    assert_ne!(
+        restored["compositions"]["overview"]["revision"],
+        before["compositions"]["overview"]["revision"]
+    );
     assert!(call("/compositions/overview/run-01").await.is_ok());
     server.runtime.0.write().unwrap().remove("runs").unwrap();
     assert_eq!(discover().await.err(), Some(UNAVAILABLE));

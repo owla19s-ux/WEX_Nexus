@@ -69,13 +69,23 @@ pub fn available_steps(actions: &[Operation]) -> Vec<Value> {
         .collect()
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    #[serde(skip)]
+    pub(crate) revision: String,
     #[serde(skip_serializing)]
     pub(crate) id: String,
     label: String,
     pub(crate) steps: Vec<Step>,
+}
+
+// Publication compares definitions and keeps the previous Arc (and revision)
+// for continuously registered recipes whose content did not change.
+impl PartialEq for Recipe {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.label == other.label && self.steps == other.steps
+    }
 }
 
 pub type Catalog = BTreeMap<String, Arc<Recipe>>;
@@ -84,7 +94,7 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
     let invalid = || io::Error::other("invalid or duplicate composition");
     let definitions: Vec<Recipe> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let mut catalog = Catalog::new();
-    for recipe in definitions {
+    for mut recipe in definitions {
         let id = &recipe.id;
         if id.is_empty()
             || id.len() > 48
@@ -108,6 +118,10 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
         if !matches!(kind, Kind::Summary | Kind::Description) {
             return Err(invalid());
         }
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| io::Error::other("cannot allocate composition revision"))?;
+        recipe.revision = format!("{:032x}", u128::from_be_bytes(bytes));
         catalog.insert(recipe.id.clone(), Arc::new(recipe));
     }
     Ok(catalog)
@@ -121,7 +135,7 @@ impl Recipe {
     }
     pub fn describe(&self) -> Value {
         let signatures: Vec<_> = self.steps.iter().map(|s| s.signature()).collect();
-        json!({"label":self.label,"steps":self.steps,"signatures":signatures})
+        json!({"revision":self.revision,"label":self.label,"steps":self.steps,"signatures":signatures})
     }
 }
 

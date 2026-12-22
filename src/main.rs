@@ -262,6 +262,20 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     ))
 }
 
+fn check_version(
+    headers: &HeaderMap,
+    key: &'static str,
+    current: Option<&str>,
+) -> Result<(), Error> {
+    let mut expected = headers.get_all(key).iter();
+    if let Some(value) = expected.next() {
+        if expected.next().is_some() || Some(value.as_bytes()) != current.map(str::as_bytes) {
+            return Err((StatusCode::CONFLICT, "stale_response"));
+        }
+    }
+    Ok(())
+}
+
 async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Observation> {
     let owner = authenticate(&server, &headers, &uri)?;
     // Static registry. No request text is joined onto a filesystem path.
@@ -302,12 +316,12 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         }
     }
     let generation = generation_token(initial.as_ref());
-    let mut expected = headers.get_all("x-nexus-generation").iter();
-    if let Some(value) = expected.next() {
-        if expected.next().is_some() || value.as_bytes() != generation.as_bytes() {
-            return Err((StatusCode::CONFLICT, "stale_response"));
-        }
-    }
+    check_version(&headers, "x-nexus-generation", Some(&generation))?;
+    check_version(
+        &headers,
+        "x-nexus-composition-revision",
+        recipe.map(|r| r.revision.as_str()),
+    )?;
     let dir = match initial.as_ref().and_then(|g| g.directory.as_ref()) {
         Some(path) if path.is_absolute() => path.clone(),
         Some(_) => return Err((StatusCode::SERVICE_UNAVAILABLE, "access_unavailable")),

@@ -206,6 +206,56 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(self.query(client, "/capabilities", OWNER)["actions"], ["progress", "read-counts"])
             self.query(client, "/compositions/overview/run-03", OWNER)
 
+    def test_composition_revision_across_reload(self):
+        config = self.root / "recipes.json"
+        definitions = json.loads(Path("compositions.json").read_bytes())
+        config.write_text(json.dumps(definitions))
+        with service(self.root, compositions=config, reload=True) as address:
+            client = self.client(address)
+            path = "/compositions/overview/run-01"
+
+            def discover():
+                return self.query(client, "/capabilities", VIEWER)["compositions"]
+
+            def publish(items):
+                candidate = config.with_suffix(".tmp")
+                candidate.write_text(json.dumps(items))
+                candidate.replace(config)
+                deadline = time.monotonic() + 4
+                while True:
+                    current = discover()
+                    if {k: v["label"] for k, v in current.items()} == {r["id"]: r["label"] for r in items}:
+                        return current
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+
+            def check(revision, expected, route=path):
+                client.request("GET", route, headers={"Authorization": f"Bearer {VIEWER}",
+                    "X-Nexus-Composition-Revision": revision, "X-Nexus-Generation": "static"})
+                response = client.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, expected, body)
+                if expected == 409:
+                    self.assertEqual(body, b"stale_response")
+
+            first = discover()
+            old = first["overview"]["revision"]
+            check(old, 200)
+            check(old, 403, "/compositions/brief/run-02")
+            check(old, 409, "/progress/run-01")
+            check(first["brief"]["revision"], 409)
+            changed = [dict(r, label="updated") if r["id"] == "overview" else r for r in definitions]
+            second = publish(changed)
+            self.assertEqual(second["brief"], first["brief"])
+            check(old, 409)
+            new = second["overview"]["revision"]
+            check(new, 200)
+            publish([])
+            check(new, 404)
+            restored = publish(changed)
+            check(new, 409)
+            check(restored["overview"]["revision"], 200)
+
     def test_named_compositions(self):
         rule = dict(owner=True, viewer=True, generation=1)
         access = self.root / "access.json"
