@@ -3,6 +3,7 @@ use source::{Provider, Run};
 mod composition;
 mod identity;
 mod progress;
+mod reload;
 mod sp;
 mod web;
 mod workspace;
@@ -324,7 +325,11 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     if initial != grant(&server, entry, owner, operation).await?.0 {
         return Err((StatusCode::CONFLICT, "stale_response"));
     }
-    let _current = server.runtime.validate(&lease)?;
+    let _current = if recipe.is_some() {
+        server.runtime.validate(&lease)?
+    } else {
+        server.runtime.validate_runs(workspace)?
+    };
     identity_result?;
     let plan = result?;
     server.registry.bind(run, binding)?;
@@ -387,10 +392,10 @@ async fn main() -> std::io::Result<()> {
             "set absolute runtime and explicit data root"
         );
     }
-    let recipes = match env::var_os("NEXUS_COMPOSITIONS") {
-        Some(path) => composition::compile(&std::fs::read(path)?)?,
-        None => composition::compile(include_bytes!("../compositions.json"))?,
-    };
+    let (recipes, watcher) = reload::load(
+        env::var_os("NEXUS_COMPOSITIONS").map(PathBuf::from),
+        env::var_os("NEXUS_RELOAD_COMPOSITIONS"),
+    )?;
     let runs = source::load(
         env::var_os("NEXUS_FIXTURES")
             .map(PathBuf::from)
@@ -407,6 +412,7 @@ async fn main() -> std::io::Result<()> {
         viewer: session("NEXUS_VIEWER"),
     };
     assert!(server.owner != server.viewer, "sessions must differ");
+    let runtime = server.runtime.clone();
     let app = Router::new()
         .route("/capabilities", get(capabilities))
         .route("/compositions/{name}/{run}", get(status))
@@ -418,6 +424,11 @@ async fn main() -> std::io::Result<()> {
         .with_state(server)
         .merge(web::routes());
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let task = watcher.map(|watcher| tokio::spawn(watcher.run(runtime)));
     println!("http://{}", listener.local_addr()?);
-    axum::serve(listener, app).await
+    let result = axum::serve(listener, app).await;
+    if let Some(task) = task {
+        task.abort();
+    }
+    result
 }

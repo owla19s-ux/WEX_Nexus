@@ -70,6 +70,10 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 
 服务默认内置 [compositions.json](compositions.json)。可将 NEXUS_COMPOSITIONS 设为本机 JSON 文件路径，重启后以该文件替换默认列表。空数组关闭命名组合，原有 /progress 仍可用。每项包含唯一 id（1 到 48 个小写英文字母、数字或连字符）、显示名称 label 和顺序固定的 steps。第一步 read-counts 适用于三类来源，旧版 research-status 仅适用于计划。两者均输出整体计数。summarize 将计数转为摘要，describe 或 exceptions 可把摘要转为说明。启动时按步骤输入输出类型检查，拒绝类型错接、循环和递归引用。未知步骤、额外字段和重复编号会使启动失败。组合不能包含命令、路径或令牌。
 
+**可选热重载**　启动时同时设置 `NEXUS_COMPOSITIONS` 和 `NEXUS_RELOAD_COMPOSITIONS=1`。默认关闭。服务每隔约 500 毫秒检查指定的本地普通文件（最多 1 MiB）。先写同目录临时文件，再原子替换，避免把写入中的有效片段当成完整列表。首次加载无效会阻止启动。运行中读取或校验失败则保留上一版，修复后自动恢复。查看服务端标准错误日志确认更新，重新请求 `/capabilities` 获取新列表。
+
+同一进程内可增删组合、修改显示名。已发布过的 ID 即使删除后再加入，也要保持原步骤，改步骤请用新 ID。重启后不保留 ID 历史。仅改变 JSON 排版或组合排列不会换代。切换时仍在执行的旧组合请求返回 `409 stale_response`，普通进度查询不受影响。
+
 有 progress 和对应读取权限的客户端可从 `GET /capabilities` 的 compositions 查看定义，使用 `GET /compositions/brief/run-01` 等路径调用。跨来源示例为 `GET /compositions/overview/run-03`。使用相同的会话、来源、代次与撤权检查。组合返回值沿用进度结构，生成的文字在 status.description。
 
 命名组合的对照文件使用 wex-progress-v2，另存组合编号与步骤。载入时只匹配本机已登记定义，文件内容不会直接执行。缺少组合或步骤有变时，需重新选择查看方式。原有 v1 文件继续使用计数视图。
@@ -215,4 +219,4 @@ python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_rebind_mov
 
 锁测试只在进程退出后的测试临时目录重置 .graph-transaction.lock，检查首次读取重新创建、已有内容保留、只读拒绝和恢复。业务文件单独比对。不要对实际任务目录做上述锁操作。Linux 的 Windows 目标 cargo check 不执行这些原生断言。
 
-[服务运行时设计与 Cordis 研究](docs/research/cordis-runtime.md) · 运行 `cargo test --locked` 验证依赖生命周期。当前服务在启动时加载运行记录和组合配置，修改文件后需重启。
+[服务运行时设计与 Cordis 研究](docs/research/cordis-runtime.md) · 运行 `cargo test --locked` 验证依赖生命周期。运行记录在启动时加载，组合配置可按需启用热重载。

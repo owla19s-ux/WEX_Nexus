@@ -20,12 +20,15 @@ def directory_id(path):
 
 
 @contextmanager
-def service(root, runtime=None, access=None, compositions=None, runs=None):
+def service(root, runtime=None, access=None, compositions=None, runs=None, reload=False):
     env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(root))
     env.pop("NEXUS_SP_BIN", None)
     env.pop("NEXUS_ACCESS", None)
     env.pop("NEXUS_COMPOSITIONS", None)
     env.pop("NEXUS_RUNS", None)
+    env.pop("NEXUS_RELOAD_COMPOSITIONS", None)
+    if reload:
+        env["NEXUS_RELOAD_COMPOSITIONS"] = "1"
     if runs:
         env["NEXUS_RUNS"] = str(runs)
     if compositions:

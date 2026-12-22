@@ -45,6 +45,35 @@ impl Runtime {
             .ok_or(UNAVAILABLE)
     }
 
+    pub fn publish(&self, catalog: Catalog) -> Result<bool, Error> {
+        let mut scope = self.0.write().map_err(|_| UNAVAILABLE)?;
+        let active = scope.acquire("recipes").ok_or(UNAVAILABLE)?;
+        if active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?.as_ref() == &catalog {
+            return Ok(false);
+        }
+        let next = Arc::new(catalog);
+        scope
+            .update("recipes", move |_| Ok(next.clone()))
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(true)
+    }
+
+    // Ordinary queries only depend on runs. Catalog updates must not interrupt them.
+    pub fn validate_runs(
+        &self,
+        workspace: &Workspace,
+    ) -> Result<RwLockReadGuard<'_, Scope>, Error> {
+        let guard = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let active = guard.acquire("runs").ok_or(UNAVAILABLE)?;
+        if !Arc::ptr_eq(
+            active.get::<Arc<Vec<Run>>>().ok_or(UNAVAILABLE)?,
+            &workspace.runs,
+        ) {
+            return Err((StatusCode::CONFLICT, "stale_response"));
+        }
+        Ok(guard)
+    }
+
     // Hold only during synchronous publication, never during upstream I/O.
     pub fn validate(&self, lease: &Lease) -> Result<RwLockReadGuard<'_, Scope>, Error> {
         let guard = self.0.read().map_err(|_| UNAVAILABLE)?;

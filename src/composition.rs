@@ -69,13 +69,13 @@ pub fn available_steps(actions: &[Operation]) -> Vec<Value> {
         .collect()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     #[serde(skip_serializing)]
     id: String,
     label: String,
-    steps: Vec<Step>,
+    pub(crate) steps: Vec<Step>,
 }
 
 pub type Catalog = BTreeMap<String, Recipe>;

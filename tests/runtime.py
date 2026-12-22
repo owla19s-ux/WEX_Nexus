@@ -244,6 +244,46 @@ class Runtime(unittest.TestCase):
             self.assertEqual(read(409, plans=[dict(plan, id="other")]), b"verify_identity")
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_live_composition_reload(self):
+        self.register()
+        config = self.root / "recipes.json"
+        shutil.copyfile("compositions.json", config)
+        folder = self.root / "a"
+        binary = self.root / "stub"
+        binary.write_text("""#!/bin/sh
+touch "$1/started-$$"
+while [ ! -f "$1/release" ]; do sleep 0.02; done
+echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+""")
+        binary.chmod(0o700)
+        with api.service(self.root, binary, compositions=config, reload=True) as address:
+            discovery = self.client(address)
+            recipe, progress = self.client(address), self.client(address)
+            path = "/compositions/overview/run-01"
+            headers = {"Authorization": f"Bearer {api.OWNER}"}
+            recipe.request("GET", path, headers=headers)
+            progress.request("GET", "/progress/run-01", headers=headers)
+            deadline = time.monotonic() + 2.5
+            try:
+                while len(list(folder.glob("started-*"))) < 2:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                candidate = config.with_suffix(".tmp")
+                candidate.write_text("[]")
+                candidate.replace(config)
+                while self.query(discovery, "/capabilities", api.OWNER)["compositions"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.04)
+            finally:
+                (folder / "release").touch()
+            response = recipe.getresponse()
+            self.assertEqual(response.status, 409)
+            self.assertEqual(response.read(), b"stale_response")
+            response = progress.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            self.query(discovery, path, api.OWNER, 404)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_late_response(self):
         self.register()
         access = self.root / "access.json"
