@@ -1,6 +1,8 @@
-//! Validate a linear read-only data flow at registration, before any source is opened.
+//! Compile authorized read-only compositions before opening any source.
+mod organization;
 use crate::{source::Reading, Error, Operation};
 use axum::http::StatusCode;
+use organization::{Context, Inputs, Output, Registry, Strategy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io, sync::Arc};
@@ -73,6 +75,10 @@ pub fn available_steps(actions: &[Operation]) -> Vec<Value> {
 #[serde(untagged, deny_unknown_fields)]
 enum Instruction {
     Step(Step),
+    Organize {
+        organize: String,
+        inputs: Vec<String>,
+    },
     Join {
         join: Vec<String>,
     },
@@ -90,7 +96,19 @@ struct Definition {
     steps: Vec<Instruction>,
 }
 
+impl Definition {
+    fn organization(&self) -> Option<(&str, &[String])> {
+        match self.steps.as_slice() {
+            [Instruction::Join { join }] => Some(("join", join)),
+            [Instruction::Organize { organize, inputs }] => Some((organize, inputs)),
+            _ => None,
+        }
+    }
+}
+
 pub struct Recipe {
+    strategy: Strategy,
+    inputs: Vec<String>,
     pub(crate) revision: String,
     pub(crate) id: String,
     label: String,
@@ -106,6 +124,8 @@ pub struct Recipe {
 impl PartialEq for Recipe {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
+            && self.strategy.name == other.strategy.name
+            && self.inputs == other.inputs
             && self.label == other.label
             && self.steps == other.steps
             && self.dependencies == other.dependencies
@@ -116,6 +136,11 @@ impl PartialEq for Recipe {
 pub type Catalog = BTreeMap<String, Arc<Recipe>>;
 
 pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
+    compile_with(bytes, &Registry::builtins()?)
+}
+
+fn compile_with(bytes: &[u8], registry: &Registry) -> io::Result<Catalog> {
+    let linear = registry.get("linear")?;
     let invalid = || io::Error::other("invalid or duplicate composition");
     let definitions: Vec<Definition> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let mut indexed = BTreeMap::new();
@@ -138,7 +163,7 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
     }
     let mut catalog = Catalog::new();
     for (id, definition) in &indexed {
-        if matches!(definition.steps.as_slice(), [Instruction::Join { .. }]) {
+        if definition.organization().is_some() {
             continue;
         }
         // Every named composition consumes a run, so references can only
@@ -163,6 +188,8 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
             }
         }
         let recipe = Recipe {
+            strategy: linear,
+            inputs: vec![],
             id: id.clone(),
             label: definition.label.clone(),
             steps,
@@ -190,15 +217,19 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
     // Only complete linear description pipelines may participate. They all
     // consume the same authorized reading and share the summary by construction.
     for (id, definition) in &indexed {
-        let [Instruction::Join { join }] = definition.steps.as_slice() else {
+        let Some((name, names)) = definition.organization() else {
             continue;
         };
-        if !(2..=16).contains(&join.len()) {
+        let strategy = registry.get(name)?;
+        let Inputs::Descriptions { min, ordered } = strategy.inputs else {
+            return Err(invalid());
+        };
+        if !(min.max(1)..=16).contains(&names.len()) {
             return Err(invalid());
         }
         let mut branches = BTreeMap::new();
         let mut steps = Vec::new();
-        for name in join {
+        for name in names {
             let branch = catalog.get(name).ok_or_else(invalid)?;
             let [read, Step::Summarize, Step::Describe | Step::Exceptions] =
                 branch.steps.as_slice()
@@ -215,6 +246,12 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
         catalog.insert(
             id.clone(),
             Arc::new(Recipe {
+                strategy,
+                inputs: if ordered {
+                    names.to_vec()
+                } else {
+                    branches.keys().cloned().collect()
+                },
                 id: id.clone(),
                 label: definition.label.clone(),
                 steps,
@@ -234,10 +271,14 @@ fn revision() -> io::Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-pub type PlanKey = (Vec<Step>, BTreeMap<String, Step>);
+pub type PlanKey = (&'static str, Vec<Step>, Vec<(String, Step)>);
 
 #[derive(Serialize)]
 pub struct Receipt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    organization: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<String>,
     id: String,
     revision: String,
     steps: Vec<Step>,
@@ -256,12 +297,21 @@ impl Recipe {
     }
 
     pub fn plan_key(&self) -> PlanKey {
-        (self.steps.clone(), self.outputs())
+        (
+            self.strategy.name,
+            self.steps.clone(),
+            self.inputs
+                .iter()
+                .map(|id| (id.clone(), self.branches[id].steps[2]))
+                .collect(),
+        )
     }
 
     // Capture the exact definition held by the validated query, never a fresh lookup.
     pub fn receipt(&self) -> Receipt {
         Receipt {
+            organization: (!self.inputs.is_empty()).then_some(self.strategy.name),
+            inputs: self.inputs.clone(),
             id: self.id.clone(),
             revision: self.revision.clone(),
             steps: self.steps.clone(),
@@ -280,6 +330,7 @@ impl Recipe {
     pub fn describe(&self) -> Value {
         let signatures: Vec<_> = self.steps.iter().map(|s| s.signature()).collect();
         let mut description = json!({"revision":self.revision,"label":self.label,"steps":self.steps,"signatures":signatures});
+        description["organization"] = json!(self.strategy.name);
         if !self.dependencies.is_empty() {
             description["uses"] = json!(self
                 .dependencies
@@ -288,6 +339,7 @@ impl Recipe {
                 .collect::<Vec<_>>());
         }
         if !self.branches.is_empty() {
+            description["inputs"] = json!(self.inputs);
             description["branches"] = json!(self.outputs());
         }
         description
@@ -304,21 +356,15 @@ pub fn apply(recipe: Option<&Recipe>, reading: Reading, raw: bool) -> Result<Val
     // All validated non-raw pipelines have exactly one summary node.
     let invalid = (StatusCode::BAD_GATEWAY, "invalid_counts");
     let summary = reading.counts.summarize().ok_or(invalid)?;
-    let render = |step: Step| match step {
-        Step::Describe => Ok(summary.describe()),
-        Step::Exceptions => Ok(summary.exceptions()),
-        _ => Err(invalid),
-    };
     if let Some(recipe) = recipe {
-        if let Some(step) = recipe.steps.get(2) {
-            result["description"] = render(*step)?.into();
-        }
-        if !recipe.branches.is_empty() {
-            let mut outputs = BTreeMap::new();
-            for (id, branch) in &recipe.branches {
-                outputs.insert(id, render(branch.steps[2])?);
-            }
-            result["branches"] = json!(outputs);
+        let context = Context {
+            summary: &summary,
+            recipe,
+        };
+        match (recipe.strategy.execute)(&context).ok_or(invalid)? {
+            Output::Summary => (),
+            Output::Text(text) => result["description"] = text.into(),
+            Output::Branches(values) => result["branches"] = json!(values),
         }
     }
     result["summary"] = json!(summary);

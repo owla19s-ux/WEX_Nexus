@@ -98,6 +98,21 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 
 `join` 必须是唯一指令，引用 2 到 16 个不同的线性说明组合。各分支须有相同的读取步骤，经过 summarize，最后执行 describe 或 exceptions。服务端按所有分支的权限进行发现和调用校验。每次请求只读取一次、计算一次摘要，再依次生成各分支的文本。响应中的 `status.summary` 是共享摘要，`status.branches` 按组合 ID 返回文本。发现信息及回执中的 `steps` 表示共享步骤，`branches` 列出各分支末步。分支定义换代会刷新汇合组合版本，改变分支集合或末步需使用新组合 ID。当前不支持跨运行汇合或嵌套 join。
 
+### 组织方式
+
+服务端通过 [组织策略注册表](src/composition/organization.rs) 选择执行方式。原有步骤链和 `use` 对应 `linear`，原有 `join` 语法仍有效。下面两项可同时加入上文定义了 `brief`、`alerts` 的配置数组。它们复用同一组能力，分别生成分支结果和有序文本。
+
+```json
+[
+  {"id":"details","label":"分项","steps":[{"organize":"join","inputs":["brief","alerts"]}]},
+  {"id":"digest","label":"简报","steps":[{"organize":"report","inputs":["alerts","brief"]}]}
+]
+```
+
+访问 `/compositions/digest/run-01`，`status.description` 会先列异常再列进度。report 接受 1 到 16 个不重复的线性说明组合，读取步骤须一致。join 不区分输入顺序。更换策略或修改 report 输入顺序需使用新的组合 ID。发现信息中的 `organization` 标明策略，非线性组合还在发现信息和回执中返回 `inputs` 与 `organization`。
+
+当前策略为进程内可信 Rust 函数，配置只引用已注册名称。策略在读取和汇总后运行，共用本次请求的摘要。核心检查全部分支权限并核对版本。暂不支持外部代码热加载、任意嵌套组织、跨来源调度或对策略代码的强制中断。
+
 **可选热重载**　启动时同时设置 `NEXUS_COMPOSITIONS` 和 `NEXUS_RELOAD_COMPOSITIONS=1`。默认关闭。服务每隔约 500 毫秒检查指定的本地普通文件（最多 1 MiB）。先写同目录临时文件，再原子替换，避免把写入中的有效片段当成完整列表。首次加载无效会阻止启动。运行中读取或校验失败则保留上一版，修复后自动恢复。查看服务端标准错误日志确认更新，重新请求 `/capabilities` 获取新列表。
 
 同一进程内可增删组合、修改显示名。已发布过的 ID 即使删除后再加入，也要保持原步骤，改步骤请用新 ID。重启后不保留 ID 历史。仅改变 JSON 排版或组合排列不会换代。在途请求使用的组合被修改或移除时返回 `409 stale_response`，删除后同名恢复也会使旧请求失效。持续登记且定义未变的组合和普通进度查询不受其他组合更新影响。

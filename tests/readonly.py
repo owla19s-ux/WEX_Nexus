@@ -240,6 +240,39 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(self.query(client, "/capabilities", OWNER)["actions"], ["progress", "read-counts"])
             self.query(client, "/compositions/overview/run-03", OWNER)
 
+    def test_registered_report_order_and_reload(self):
+        config = self.root / "recipes.json"
+        items = json.loads(Path("compositions.json").read_bytes())
+        order = ["exceptions", "brief"]
+        items.append(dict(id="digest", label="digest", steps=[dict(organize="report", inputs=order)]))
+        config.write_text(json.dumps(items))
+        access = self.root / "access.json"
+        rule = dict(generation=1, owner=True, viewer=["read-counts", "progress"])
+        access.write_text(json.dumps({"run-01": rule}))
+        with service(self.root, access=access, compositions=config, reload=True) as address:
+            client = self.client(address)
+            path = "/compositions/digest/run-01"
+            self.assertNotIn("digest", self.query(client, "/capabilities", VIEWER)["compositions"])
+            self.query(client, path, VIEWER, 403)
+            definitions = self.query(client, "/capabilities", OWNER)["compositions"]
+            self.assertEqual(definitions["digest"]["organization"], "report")
+            self.assertEqual(definitions["brief"]["organization"], "linear")
+            result = self.query(client, path, OWNER)
+            self.assertEqual(result["composition"]["inputs"], order)
+            self.assertEqual(result["composition"]["organization"], "report")
+            lines = []
+            for name in order:
+                single = self.query(client, "/compositions/" + name + "/run-01", OWNER)
+                lines.append(definitions[name]["label"] + "：" + single["status"]["description"])
+            self.assertEqual(result["status"]["description"], "\n".join(lines))
+            order.reverse()
+            config.write_text(json.dumps(items))
+            deadline = time.monotonic() + 4
+            while self.query(client, "/runtime/services", OWNER)["composition_reload"] != "rejected":
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            self.assertEqual(self.query(client, path, OWNER)["composition"], result["composition"])
+
     def test_shared_composition_dependencies(self):
         config = self.root / "recipes.json"
         access = self.root / "access.json"
