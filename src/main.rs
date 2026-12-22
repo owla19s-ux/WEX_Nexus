@@ -1,3 +1,4 @@
+mod sp;
 use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode, Uri},
@@ -5,12 +6,15 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sp::Action;
 use std::{env, path::PathBuf};
 use tokio::net::TcpListener;
 
 #[derive(Clone)]
 struct Server {
     root: PathBuf,
+    binary: Option<PathBuf>,
     owner: String,
     viewer: String,
 }
@@ -30,7 +34,7 @@ struct Plan {
 #[derive(Serialize)]
 struct Observation {
     run: &'static str,
-    status: Plan,
+    status: Value,
 }
 
 type Error = (StatusCode, &'static str);
@@ -54,25 +58,55 @@ async fn status(
         return Err((StatusCode::BAD_REQUEST, "unexpected_query"));
     }
     // Static registry. No request text is joined onto a filesystem path.
-    let (run, directory, source) = match uri.path() {
-        "/research-status/run-01" => ("run-01", "a", "alpha"),
-        "/research-status/run-02" if token == server.owner => ("run-02", "b", "beta"),
-        "/research-status/run-02" => return Err((StatusCode::FORBIDDEN, "denied")),
-        _ => return Err((StatusCode::NOT_FOUND, "unknown_run")),
+    let parts: Vec<_> = uri.path().split('/').collect();
+    let unknown = (StatusCode::NOT_FOUND, "unknown_run");
+    let (action, reference) = match parts.as_slice() {
+        ["", "research-status", r] => (Action::Status, *r),
+        ["", "research-queue-status", r] => (Action::Queue, *r),
+        ["", "research-window", r, i] if i.bytes().all(|b| b.is_ascii_digit()) => {
+            (Action::Window(i.parse().map_err(|_| unknown)?), *r)
+        }
+        _ => return Err(unknown),
     };
-    let path = server.root.join(directory).join("layout.json");
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable"))?;
-    let plan: Plan =
-        serde_json::from_slice(&bytes).map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
-    if plan.source != source || plan.id != "layout" {
-        return Err((StatusCode::CONFLICT, "verify_identity"));
-    }
+    let (run, directory, source) = match reference {
+        "run-01" => ("run-01", "a", "alpha"),
+        "run-02" if token == server.owner => ("run-02", "b", "beta"),
+        "run-02" => return Err((StatusCode::FORBIDDEN, "denied")),
+        _ => return Err(unknown),
+    };
+    let dir = server.root.join(directory);
+    let plan = if let Some(binary) = server.binary {
+        sp::query(&binary, &dir, source, action).await?
+    } else {
+        if !matches!(action, Action::Status) {
+            return Err(unknown);
+        }
+        let bytes = tokio::fs::read(dir.join("layout.json"))
+            .await
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable"))?;
+        let invalid = (StatusCode::BAD_GATEWAY, "invalid_status");
+        let p: Plan = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+        p.validate(source)?;
+        serde_json::to_value(p).map_err(|_| invalid)?
+    };
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Observation { run, status: plan }),
     ))
+}
+
+impl Plan {
+    fn validate(&self, source: &str) -> Result<(), Error> {
+        if self.source != source || self.id != "layout" {
+            return Err((StatusCode::CONFLICT, "verify_identity"));
+        }
+        let terminal =
+            u128::from(self.completed) + u128::from(self.failed) + u128::from(self.interrupted);
+        if terminal > u128::from(self.submitted) || self.submitted > self.total {
+            return Err((StatusCode::BAD_GATEWAY, "invalid_status"));
+        }
+        Ok(())
+    }
 }
 
 fn session(name: &str) -> String {
@@ -84,7 +118,15 @@ fn session(name: &str) -> String {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
+    let binary = env::var_os("NEXUS_SP_BIN").map(PathBuf::from);
+    if let Some(path) = &binary {
+        assert!(
+            path.is_absolute() && env::var_os("NEXUS_FIXTURES").is_some(),
+            "set absolute runtime and explicit data root"
+        );
+    }
     let server = Server {
+        binary,
         root: env::var_os("NEXUS_FIXTURES")
             .map(PathBuf::from)
             .unwrap_or_else(|| "fixtures".into()),
@@ -94,6 +136,8 @@ async fn main() -> std::io::Result<()> {
     assert!(server.owner != server.viewer, "sessions must differ");
     let app = Router::new()
         .route("/research-status/{run}", get(status))
+        .route("/research-queue-status/{run}", get(status))
+        .route("/research-window/{run}/{index}", get(status))
         .with_state(server);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     println!("http://{}", listener.local_addr()?);

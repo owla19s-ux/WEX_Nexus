@@ -15,12 +15,15 @@ A, B = "/research-status/run-01", "/research-status/run-02"
 
 
 @contextmanager
-def service(root):
+def service(root, runtime=None):
+    env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(root))
+    env.pop("NEXUS_SP_BIN", None)
+    if runtime:
+        env["NEXUS_SP_BIN"] = str(runtime)
     binary = Path("target/debug/wex-nexus" + (".exe" if os.name == "nt" else ""))
     with subprocess.Popen(
         [binary], stdout=subprocess.PIPE, text=True,
-        env=dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER,
-                 NEXUS_FIXTURES=str(root)),
+        env=env,
     ) as process:
         try:
             address = process.stdout.readline().strip()

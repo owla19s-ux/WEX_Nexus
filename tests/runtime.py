@@ -1,0 +1,103 @@
+"""Exercise actual SP if WEX_RUNTIME and WEX_GRID are supplied."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+
+import readonly as api
+
+RUNTIME = os.getenv("WEX_RUNTIME")
+GRID = os.getenv("WEX_GRID")
+
+
+def snapshot(root):
+    files, locks = {}, {}
+    for path in root.rglob("*"):
+        if path.is_file():
+            target = locks if path.name == ".graph-transaction.lock" else files
+            target[path.relative_to(root)] = path.read_bytes()
+    return files, locks
+
+
+class Runtime(unittest.TestCase):
+    setUp = api.ReadOnly.setUp
+    client = api.ReadOnly.client
+    query = api.ReadOnly.query
+
+    def register(self):
+        for name, source in [("a", "alpha"), ("b", "beta")]:
+            directory = self.root / name
+            (directory / "layout.json").unlink()
+            (directory / ".nexus-source").write_text(source)
+
+    @unittest.skipUnless(RUNTIME and GRID, "set WEX_RUNTIME and WEX_GRID")
+    def test_real_runtime(self):
+        self.register()
+        grid = Path(GRID).read_bytes()
+        # Only the pinned four-case example may be stepped in this test.
+        import hashlib
+        self.assertEqual(hashlib.sha256(grid.replace(b"\r\n", b"\n")).hexdigest(),
+                         "7627028f8dbc4ea48d9d10cbd4076aefe3164cd01691b60fafeed3951e7e2762")
+
+        def sp(folder, action, *args, data=b""):
+            result = subprocess.run([RUNTIME, self.root / folder, action, *args],
+                                    input=data, capture_output=True, check=True, timeout=15)
+            return json.loads(result.stdout)
+
+        for folder in ["a", "b"]:
+            sp(folder, "research-create", "layout", data=grid)
+            sp(folder, "research-queue-create", "demo",
+               data=b'{"plans":["layout"],"budget":4}')
+        sp("a", "research-local-step", "layout", "128")
+        before, locks = snapshot(self.root)
+        with api.service(self.root, RUNTIME) as address:
+            client = self.client(address)
+            for _ in range(2):
+                plan = self.query(client, api.A, api.VIEWER)["status"]
+                self.assertEqual((plan["completed"], plan["total"], plan["finished"]), (3, 4, False))
+            self.assertEqual(self.query(client, api.B, api.OWNER)["status"]["submitted"], 0)
+            queue = self.query(client, "/research-queue-status/run-01", api.VIEWER)["status"]
+            self.assertNotIn("submitted", queue)
+            self.assertFalse(queue["blocked"])
+            self.assertEqual(queue["plans"], [plan])
+            for route in ["/research-queue-status/run-02", "/research-window/run-02/0"]:
+                self.query(client, route, api.VIEWER, 403)
+            window = "/research-window/run-01/"
+            self.assertIsNone(self.query(client, window + "3", api.VIEWER)["status"]["batch"])
+            batch = self.query(client, window + "0", api.VIEWER)["status"]["batch"]
+            self.assertEqual(len(batch["cases"]), 3)
+            self.query(client, window + "-1", api.VIEWER, 404)
+            self.query(client, window + "4", api.VIEWER, 502)
+        after, new_locks = snapshot(self.root)
+        self.assertEqual(before, after)
+        print("transaction locks before/after:", list(locks), list(new_locks),
+              "content changed:", locks != new_locks)
+
+        # Explicit test setup only. A fresh instruction may advance the plan.
+        self.assertEqual(sp("a", "research-local-step", "layout", "128")["completed"], 4)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_process_errors(self):
+        self.register()
+        binary = self.root / "stub"
+        with api.service(self.root, binary) as address:
+            client = self.client(address)
+            self.query(client, api.A, api.OWNER, 503)
+            for code, status, error in [
+                ("exit 7", 502, b"runtime_failed"),
+                ("echo '{}'", 502, b"invalid_status"),
+                ("head -c 65537 /dev/zero", 502, b"output_limit"),
+                ("exec sleep 9", 504, b"runtime_timeout"),
+            ]:
+                binary.write_text("#!/bin/sh\n" + code + "\n")
+                binary.chmod(0o700)
+                client.timeout = 8
+                client.close()
+                self.assertEqual(self.query(client, api.A, api.OWNER, status), error)
+            (self.root / "a/.nexus-source").write_text("beta")
+            self.query(client, api.A, api.OWNER, 409)
+
+
+if __name__ == "__main__":
+    unittest.main()
