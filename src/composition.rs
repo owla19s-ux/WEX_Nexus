@@ -73,6 +73,9 @@ pub fn available_steps(actions: &[Operation]) -> Vec<Value> {
 #[serde(untagged, deny_unknown_fields)]
 enum Instruction {
     Step(Step),
+    Join {
+        join: Vec<String>,
+    },
     Reference {
         #[serde(rename = "use")]
         target: String,
@@ -95,6 +98,7 @@ pub struct Recipe {
     // Direct target first. Include labels in equality so upstream changes
     // invalidate dependent revisions without affecting unrelated branches.
     dependencies: Vec<(String, String)>,
+    branches: BTreeMap<String, Arc<Recipe>>,
 }
 
 // Publication compares definitions and keeps the previous Arc (and revision)
@@ -105,6 +109,7 @@ impl PartialEq for Recipe {
             && self.label == other.label
             && self.steps == other.steps
             && self.dependencies == other.dependencies
+            && self.branches == other.branches
     }
 }
 
@@ -133,6 +138,9 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
     }
     let mut catalog = Catalog::new();
     for (id, definition) in &indexed {
+        if matches!(definition.steps.as_slice(), [Instruction::Join { .. }]) {
+            continue;
+        }
         // Every named composition consumes a run, so references can only
         // occur at the head of a pipeline. Expand once, never dispatch recursively.
         let mut chain = vec![definition];
@@ -154,11 +162,12 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
                 }
             }
         }
-        let mut recipe = Recipe {
+        let recipe = Recipe {
             id: id.clone(),
             label: definition.label.clone(),
             steps,
-            revision: String::new(),
+            revision: revision()?,
+            branches: BTreeMap::new(),
             dependencies: chain
                 .iter()
                 .skip(1)
@@ -176,14 +185,56 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
         if !matches!(kind, Kind::Summary | Kind::Description) {
             return Err(invalid());
         }
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes)
-            .map_err(|_| io::Error::other("cannot allocate composition revision"))?;
-        recipe.revision = format!("{:032x}", u128::from_be_bytes(bytes));
         catalog.insert(recipe.id.clone(), Arc::new(recipe));
+    }
+    // Only complete linear description pipelines may participate. They all
+    // consume the same authorized reading and share the summary by construction.
+    for (id, definition) in &indexed {
+        let [Instruction::Join { join }] = definition.steps.as_slice() else {
+            continue;
+        };
+        if !(2..=16).contains(&join.len()) {
+            return Err(invalid());
+        }
+        let mut branches = BTreeMap::new();
+        let mut steps = Vec::new();
+        for name in join {
+            let branch = catalog.get(name).ok_or_else(invalid)?;
+            let [read, Step::Summarize, Step::Describe | Step::Exceptions] =
+                branch.steps.as_slice()
+            else {
+                return Err(invalid());
+            };
+            if steps.is_empty() {
+                steps = vec![*read, Step::Summarize];
+            }
+            if steps[0] != *read || branches.insert(name.clone(), branch.clone()).is_some() {
+                return Err(invalid());
+            }
+        }
+        catalog.insert(
+            id.clone(),
+            Arc::new(Recipe {
+                id: id.clone(),
+                label: definition.label.clone(),
+                steps,
+                revision: revision()?,
+                dependencies: vec![],
+                branches,
+            }),
+        );
     }
     Ok(catalog)
 }
+
+fn revision() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| io::Error::other("cannot allocate composition revision"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+pub type PlanKey = (Vec<Step>, BTreeMap<String, Step>);
 
 #[derive(Serialize)]
 pub struct Receipt {
@@ -192,23 +243,39 @@ pub struct Receipt {
     steps: Vec<Step>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     uses: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    branches: BTreeMap<String, Step>,
 }
 
 impl Recipe {
+    fn outputs(&self) -> BTreeMap<String, Step> {
+        self.branches
+            .iter()
+            .map(|(id, r)| (id.clone(), r.steps[2]))
+            .collect()
+    }
+
+    pub fn plan_key(&self) -> PlanKey {
+        (self.steps.clone(), self.outputs())
+    }
+
     // Capture the exact definition held by the validated query, never a fresh lookup.
     pub fn receipt(&self) -> Receipt {
         Receipt {
             id: self.id.clone(),
             revision: self.revision.clone(),
             steps: self.steps.clone(),
+            branches: self.outputs(),
             uses: self.dependencies.iter().map(|(id, _)| id.clone()).collect(),
         }
     }
 
     pub fn allowed(&self, actions: &[Operation]) -> bool {
-        self.steps
-            .iter()
-            .all(|s| actions.contains(&s.signature().permission))
+        self.branches.values().all(|branch| branch.allowed(actions))
+            && self
+                .steps
+                .iter()
+                .all(|s| actions.contains(&s.signature().permission))
     }
     pub fn describe(&self) -> Value {
         let signatures: Vec<_> = self.steps.iter().map(|s| s.signature()).collect();
@@ -219,6 +286,9 @@ impl Recipe {
                 .iter()
                 .map(|(id, _)| id)
                 .collect::<Vec<_>>());
+        }
+        if !self.branches.is_empty() {
+            description["branches"] = json!(self.outputs());
         }
         description
     }
@@ -231,25 +301,27 @@ pub fn apply(recipe: Option<&Recipe>, reading: Reading, raw: bool) -> Result<Val
         result["counts"] = json!(reading.counts);
         return Ok(result);
     }
-    let transforms = recipe.map_or(&[Step::Summarize][..], |r| &r.steps[1..]);
+    // All validated non-raw pipelines have exactly one summary node.
     let invalid = (StatusCode::BAD_GATEWAY, "invalid_counts");
-    let mut counts = Some(reading.counts);
-    let mut summary = None;
-    for step in transforms {
-        match step {
-            Step::Summarize => {
-                summary = Some(counts.take().and_then(|c| c.summarize()).ok_or(invalid)?)
+    let summary = reading.counts.summarize().ok_or(invalid)?;
+    let render = |step: Step| match step {
+        Step::Describe => Ok(summary.describe()),
+        Step::Exceptions => Ok(summary.exceptions()),
+        _ => Err(invalid),
+    };
+    if let Some(recipe) = recipe {
+        if let Some(step) = recipe.steps.get(2) {
+            result["description"] = render(*step)?.into();
+        }
+        if !recipe.branches.is_empty() {
+            let mut outputs = BTreeMap::new();
+            for (id, branch) in &recipe.branches {
+                outputs.insert(id, render(branch.steps[2])?);
             }
-            Step::Describe => {
-                result["description"] = summary.as_ref().ok_or(invalid)?.describe().into()
-            }
-            Step::Exceptions => {
-                result["description"] = summary.as_ref().ok_or(invalid)?.exceptions().into()
-            }
-            _ => return Err(invalid),
+            result["branches"] = json!(outputs);
         }
     }
-    result["summary"] = json!(summary.ok_or(invalid)?);
+    result["summary"] = json!(summary);
     Ok(result)
 }
 
@@ -284,6 +356,26 @@ mod tests {
         assert!(compile(&serde_json::to_vec(&chain).unwrap()).is_ok());
         chain[0]["steps"] = json!([{"use":"c1"}]);
         assert!(compile(&serde_json::to_vec(&chain).unwrap()).is_err());
+    }
+
+    #[test]
+    fn join_requires_distinct_compatible_descriptions() {
+        let definitions: Value =
+            serde_json::from_slice(include_bytes!("../compositions.json")).unwrap();
+        for names in [
+            vec!["brief"],
+            vec!["brief", "brief"],
+            vec!["overview", "brief"],
+            vec!["brief", "missing"],
+            vec!["brief", "report"],
+        ] {
+            let mut items = definitions.clone();
+            items
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"report","label":"Report","steps":[{"join":names}]}));
+            assert!(compile(&serde_json::to_vec(&items).unwrap()).is_err());
+        }
     }
 
     #[test]

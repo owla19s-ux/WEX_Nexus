@@ -1,6 +1,6 @@
 //! Independent local configuration watchers, each with a single writer.
 use crate::{
-    composition::{compile, Catalog, Step},
+    composition::{compile, Catalog, PlanKey},
     workspace::Runtime,
 };
 use std::{
@@ -24,7 +24,7 @@ pub enum Health {
 pub struct Watcher {
     path: PathBuf,
     previous: Vec<u8>,
-    known: BTreeMap<String, Vec<Step>>,
+    known: BTreeMap<String, PlanKey>,
 }
 
 fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -62,7 +62,7 @@ pub fn load(
     let catalog = compile(&previous)?;
     let known = catalog
         .iter()
-        .map(|(id, r)| (id.clone(), r.steps.clone()))
+        .map(|(id, r)| (id.clone(), r.plan_key()))
         .collect();
     Ok((
         catalog,
@@ -83,12 +83,12 @@ impl Watcher {
         let mut added = Vec::new();
         for (id, r) in &catalog {
             match self.known.get(id) {
-                Some(steps) if steps != &r.steps => {
+                Some(steps) if steps != &r.plan_key() => {
                     return Err(io::Error::other(
                         "changed steps require a new composition id",
                     ))
                 }
-                None => added.push((id.clone(), r.steps.clone())),
+                None => added.push((id.clone(), r.plan_key())),
                 _ => {}
             }
         }
@@ -186,7 +186,7 @@ fn reload_preserves_identity_and_rejects_reused_steps() {
         previous: bytes.clone(),
         known: catalog
             .iter()
-            .map(|(id, r)| (id.clone(), r.steps.clone()))
+            .map(|(id, r)| (id.clone(), r.plan_key()))
             .collect(),
     };
     let runtime = Runtime::new(vec![], catalog).unwrap();

@@ -244,6 +244,53 @@ class Runtime(unittest.TestCase):
             self.assertEqual(read(409, plans=[dict(plan, id="other")]), b"verify_identity")
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_join_reads_once_and_checks_access(self):
+        self.register()
+        config = self.root / "recipes.json"
+        items = json.loads(Path("compositions.json").read_bytes())
+        items.insert(0, dict(id="report", label="report", steps=[dict(join=["brief", "exceptions"])]))
+        config.write_text(json.dumps(items))
+        access = self.root / "access.json"
+        access.write_text(json.dumps({"run-01": dict(generation=1, owner=True,
+                                                   viewer=["progress", "read-counts"])}))
+        binary = self.root / "stub"
+        binary.write_text("""#!/bin/sh
+echo call >> "$1/calls"
+echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+""")
+        binary.chmod(0o700)
+        calls = self.root / "a" / "calls"
+        with api.service(self.root, binary, access, compositions=config, reload=True) as address:
+            client = self.client(address)
+            path = "/compositions/report/run-01"
+            self.assertNotIn("report", self.query(client, "/capabilities", api.VIEWER)["compositions"])
+            self.query(client, path, api.VIEWER, 403)
+            def discover():
+                return self.query(client, "/capabilities", api.OWNER)["compositions"]["report"]
+            first = discover()
+            self.assertFalse(calls.exists())
+            result = self.query(client, path, api.OWNER)
+            self.assertEqual(calls.read_text().splitlines(), ["call"])
+            self.assertEqual(first["branches"], {"brief": "describe", "exceptions": "exceptions"})
+            self.assertEqual(result["composition"]["branches"], first["branches"])
+            self.assertEqual(set(result["status"]["branches"]), set(first["branches"]))
+            for name, text in result["status"]["branches"].items():
+                single = self.query(client, "/compositions/" + name + "/run-01", api.OWNER)
+                self.assertEqual(single["status"]["description"], text)
+                self.assertEqual(single["status"]["summary"], result["status"]["summary"])
+            items[-1]["label"] = "updated"
+            config.write_text(json.dumps(items))
+            deadline = time.monotonic() + 4
+            while discover()["revision"] == first["revision"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            client.request("GET", path, headers={"Authorization": f"Bearer {api.OWNER}",
+                           "X-Nexus-Composition-Revision": first["revision"]})
+            response = client.getresponse()
+            self.assertEqual(response.status, 409, response.read())
+            self.assertEqual(len(calls.read_text().splitlines()), 3)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_provider_restart_rejects_pending_request(self):
         self.register()
         config = self.root / "providers.json"
