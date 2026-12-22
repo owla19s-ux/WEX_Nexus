@@ -189,6 +189,23 @@ class ReadOnly(unittest.TestCase):
             self.query(client, base + "run-01", OWNER, 403)
             self.query(client, base + "run-03", OWNER)
 
+    def test_granted_prerequisite_must_exist_on_same_provider(self):
+        registry = self.root / "runs.json"
+        access = self.root / "access.json"
+        rule = dict(generation=1, owner=["progress", "research-status"], viewer=False)
+        access.write_text(json.dumps({"run-01": rule, "run-03": rule}))
+        with service(self.root, access=access, runs=registry) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities", OWNER)
+            self.assertEqual(catalog["actions_by_run"], {"run-01": ["progress", "research-status"]})
+            self.assertEqual(catalog["actions"], ["progress", "research-status"])
+            self.query(client, "/progress/run-01", OWNER)
+            self.query(client, "/progress/run-03", OWNER, 403)
+            self.query(client, "/compositions/overview/run-03", OWNER, 403)
+            access.write_text(json.dumps({"run-03": dict(rule, generation=2, owner=["progress", "read-counts"])}))
+            self.assertEqual(self.query(client, "/capabilities", OWNER)["actions"], ["progress", "read-counts"])
+            self.query(client, "/compositions/overview/run-03", OWNER)
+
     def test_named_compositions(self):
         rule = dict(owner=True, viewer=True, generation=1)
         access = self.root / "access.json"

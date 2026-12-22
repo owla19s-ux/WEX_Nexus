@@ -64,7 +64,7 @@ struct Grant {
     viewer: Permissions,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 enum Operation {
     Progress,
@@ -82,22 +82,28 @@ enum Permissions {
 }
 
 impl Permissions {
-    fn permits(&self, operation: Operation, provider: Provider) -> bool {
+    fn actions(&self, supported: &[Operation]) -> Vec<Operation> {
         use Operation::*;
-        match self {
-            Self::All(enabled) => *enabled,
-            Self::Only(list) => {
-                let read = list.contains(&ReadCounts)
-                    || (provider != Provider::Counts && list.contains(&ResearchStatus));
-                match operation {
-                    Progress => list.contains(&Progress) && read,
-                    ResearchQueueStatus => {
-                        list.contains(&operation) && list.contains(&ResearchStatus)
-                    }
-                    _ => list.contains(&operation),
+        // A grant cannot supply a prerequisite the provider does not implement.
+        let available = |op| {
+            supported.contains(&op)
+                && match self {
+                    Self::All(enabled) => *enabled,
+                    Self::Only(list) => list.contains(&op),
                 }
-            }
-        }
+        };
+        supported
+            .iter()
+            .copied()
+            .filter(|&op| {
+                available(op)
+                    && match op {
+                        Progress => available(ReadCounts) || available(ResearchStatus),
+                        ResearchQueueStatus => available(ResearchStatus),
+                        ResearchStatus | ReadCounts | ResearchWindow => true,
+                    }
+            })
+            .collect()
     }
 }
 
@@ -147,17 +153,13 @@ fn permitted(run: &Run, owner: bool, policy: Option<&Grants>) -> Vec<Operation> 
         return vec![];
     }
     let Some(rules) = policy else {
-        return run.supported().to_vec();
+        return Permissions::All(true).actions(run.supported());
     };
     let Some(rule) = rules.get(&run.id) else {
         return vec![];
     };
     let permissions = if owner { &rule.owner } else { &rule.viewer };
-    run.supported()
-        .iter()
-        .copied()
-        .filter(|op| permissions.permits(*op, run.provider))
-        .collect()
+    permissions.actions(run.supported())
 }
 
 async fn grant(
@@ -242,17 +244,8 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
         by_run.insert(&run.id, actions);
     }
     let runs: Vec<_> = by_run.keys().collect();
-    use Operation::*;
-    let actions: Vec<_> = [
-        Progress,
-        ResearchStatus,
-        ResearchWindow,
-        ResearchQueueStatus,
-        ReadCounts,
-    ]
-    .into_iter()
-    .filter(|op| by_run.values().any(|list| list.contains(op)))
-    .collect();
+    // Enum order preserves the existing wire order across mixed providers.
+    let actions: std::collections::BTreeSet<_> = by_run.values().flatten().copied().collect();
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
