@@ -265,10 +265,6 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
 
 async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Observation> {
     let owner = authenticate(&server, &headers, &uri)?;
-    let lease = server.runtime.acquire()?;
-    let workspace = lease
-        .get::<workspace::Workspace>()
-        .expect("registered workspace type");
     // Static registry. No request text is joined onto a filesystem path.
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
@@ -285,8 +281,13 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         ),
         _ => return Err(unknown),
     };
-    let entry = workspace
-        .runs
+    let name = match parts.as_slice() {
+        ["", "compositions", name, _] => Some(*name),
+        _ => None,
+    };
+    let query = server.runtime.query(name)?;
+    let entry = query
+        .runs()
         .iter()
         .find(|r| r.id == reference)
         .ok_or(unknown)?;
@@ -295,19 +296,13 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         return Err(unknown);
     }
     let (initial, actions) = grant(&server, entry, owner, operation).await?;
-    let recipe = match parts.as_slice() {
-        ["", "compositions", name, _] => {
-            let recipe = workspace
-                .recipes
-                .get(*name)
-                .ok_or((StatusCode::NOT_FOUND, "unknown_composition"))?;
-            if !recipe.allowed(&actions) {
-                return Err((StatusCode::FORBIDDEN, "denied"));
-            }
-            Some(recipe)
+    let recipe = query.recipe();
+    if name.is_some() {
+        let definition = recipe.ok_or((StatusCode::NOT_FOUND, "unknown_composition"))?;
+        if !definition.allowed(&actions) {
+            return Err((StatusCode::FORBIDDEN, "denied"));
         }
-        _ => None,
-    };
+    }
     // Keep u64 generations opaque to clients with floating-point JSON numbers.
     let generation = initial
         .as_ref()
@@ -344,11 +339,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     if initial != grant(&server, entry, owner, operation).await?.0 {
         return Err((StatusCode::CONFLICT, "stale_response"));
     }
-    let _current = if recipe.is_some() {
-        server.runtime.validate(&lease)?
-    } else {
-        server.runtime.validate_runs(workspace)?
-    };
+    let _current = server.runtime.validate_query(&query)?;
     identity_result?;
     let plan = result?;
     server.registry.bind(run, binding)?;

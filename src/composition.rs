@@ -3,7 +3,7 @@ use crate::{source::Reading, Error, Operation};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, sync::Arc};
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -73,12 +73,12 @@ pub fn available_steps(actions: &[Operation]) -> Vec<Value> {
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     #[serde(skip_serializing)]
-    id: String,
+    pub(crate) id: String,
     label: String,
     pub(crate) steps: Vec<Step>,
 }
 
-pub type Catalog = BTreeMap<String, Recipe>;
+pub type Catalog = BTreeMap<String, Arc<Recipe>>;
 
 pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
     let invalid = || io::Error::other("invalid or duplicate composition");
@@ -108,7 +108,7 @@ pub fn compile(bytes: &[u8]) -> io::Result<Catalog> {
         if !matches!(kind, Kind::Summary | Kind::Description) {
             return Err(invalid());
         }
-        catalog.insert(recipe.id.clone(), recipe);
+        catalog.insert(recipe.id.clone(), Arc::new(recipe));
     }
     Ok(catalog)
 }

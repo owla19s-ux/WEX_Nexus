@@ -259,19 +259,22 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
         with api.service(self.root, binary, compositions=config, reload=True) as address:
             discovery = self.client(address)
             recipe, progress = self.client(address), self.client(address)
+            unchanged = self.client(address)
             path = "/compositions/overview/run-01"
             headers = {"Authorization": f"Bearer {api.OWNER}"}
             recipe.request("GET", path, headers=headers)
+            unchanged.request("GET", "/compositions/brief/run-01", headers=headers)
             progress.request("GET", "/progress/run-01", headers=headers)
             deadline = time.monotonic() + 2.5
             try:
-                while len(list(folder.glob("started-*"))) < 2:
+                while len(list(folder.glob("started-*"))) < 3:
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.02)
                 candidate = config.with_suffix(".tmp")
-                candidate.write_text("[]")
+                definitions = json.loads(config.read_bytes())
+                candidate.write_text(json.dumps([r for r in definitions if r["id"] != "overview"]))
                 candidate.replace(config)
-                while self.query(discovery, "/capabilities", api.OWNER)["compositions"]:
+                while "overview" in self.query(discovery, "/capabilities", api.OWNER)["compositions"]:
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.04)
             finally:
@@ -279,6 +282,8 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             response = recipe.getresponse()
             self.assertEqual(response.status, 409)
             self.assertEqual(response.read(), b"stale_response")
+            response = unchanged.getresponse()
+            self.assertEqual(response.status, 200, response.read())
             response = progress.getresponse()
             self.assertEqual(response.status, 200, response.read())
             self.query(discovery, path, api.OWNER, 404)

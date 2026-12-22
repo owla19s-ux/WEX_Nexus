@@ -1,4 +1,7 @@
-use crate::{composition::Catalog, Error, Run, StatusCode};
+use crate::{
+    composition::{Catalog, Recipe},
+    Error, Run, StatusCode,
+};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 use wex_nexus::runtime::{Lease, Scope, State};
 
@@ -7,6 +10,23 @@ const UNAVAILABLE: Error = (StatusCode::SERVICE_UNAVAILABLE, "workspace_unavaila
 pub struct Workspace {
     pub runs: Arc<Vec<Run>>,
     pub recipes: Arc<Catalog>,
+}
+
+pub struct Query {
+    runs: Lease,
+    recipe: Option<Arc<Recipe>>,
+}
+
+impl Query {
+    pub fn runs(&self) -> &[Run] {
+        self.runs
+            .get::<Arc<Vec<Run>>>()
+            .expect("registered runs type")
+    }
+
+    pub fn recipe(&self) -> Option<&Recipe> {
+        self.recipe.as_deref()
+    }
 }
 
 pub struct Runtime(RwLock<Scope>);
@@ -65,11 +85,20 @@ impl Runtime {
             .ok_or(UNAVAILABLE)
     }
 
-    pub fn publish(&self, catalog: Catalog) -> Result<bool, Error> {
+    pub fn publish(&self, mut catalog: Catalog) -> Result<bool, Error> {
         let mut scope = self.0.write().map_err(|_| UNAVAILABLE)?;
         let active = scope.acquire("recipes").ok_or(UNAVAILABLE)?;
-        if active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?.as_ref() == &catalog {
+        let current = active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?;
+        if current.as_ref() == &catalog {
             return Ok(false);
+        }
+        // Preserve identity only across consecutive, unchanged registrations.
+        for (name, candidate) in &mut catalog {
+            if let Some(old) = current.get(name) {
+                if old == candidate {
+                    *candidate = old.clone();
+                }
+            }
         }
         let next = Arc::new(catalog);
         scope
@@ -78,18 +107,38 @@ impl Runtime {
         Ok(true)
     }
 
-    // Ordinary queries only depend on runs. Catalog updates must not interrupt them.
-    pub fn validate_runs(
-        &self,
-        workspace: &Workspace,
-    ) -> Result<RwLockReadGuard<'_, Scope>, Error> {
+    pub fn query(&self, name: Option<&str>) -> Result<Query, Error> {
+        let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let runs = scope.acquire("runs").ok_or(UNAVAILABLE)?;
+        // Defer unknown-composition errors until the run has been authorized.
+        let recipe = match name {
+            Some(id) => scope
+                .acquire("recipes")
+                .ok_or(UNAVAILABLE)?
+                .get::<Arc<Catalog>>()
+                .ok_or(UNAVAILABLE)?
+                .get(id)
+                .cloned(),
+            None => None,
+        };
+        Ok(Query { runs, recipe })
+    }
+
+    pub fn validate_query(&self, query: &Query) -> Result<RwLockReadGuard<'_, Scope>, Error> {
         let guard = self.0.read().map_err(|_| UNAVAILABLE)?;
-        let active = guard.acquire("runs").ok_or(UNAVAILABLE)?;
-        if !Arc::ptr_eq(
-            active.get::<Arc<Vec<Run>>>().ok_or(UNAVAILABLE)?,
-            &workspace.runs,
-        ) {
-            return Err((StatusCode::CONFLICT, "stale_response"));
+        let stale = (StatusCode::CONFLICT, "stale_response");
+        if !guard.current("runs", &query.runs) {
+            return Err(stale);
+        }
+        if let Some(recipe) = &query.recipe {
+            let active = guard.acquire("recipes").ok_or(stale)?;
+            let current = active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?;
+            if !current
+                .get(&recipe.id)
+                .is_some_and(|r| Arc::ptr_eq(r, recipe))
+            {
+                return Err(stale);
+            }
         }
         Ok(guard)
     }
@@ -146,4 +195,28 @@ fn workspace_tracks_catalog_lifetime() {
         .unwrap();
     assert!(runtime.validate(&next).is_err());
     assert!(runtime.validate(&runtime.acquire().unwrap()).is_ok());
+}
+
+#[test]
+fn queries_follow_only_continuously_registered_dependencies() {
+    let catalog = || crate::composition::compile(include_bytes!("../compositions.json")).unwrap();
+    let runtime = Runtime::new(vec![], catalog()).unwrap();
+    let plain = runtime.query(None).unwrap();
+    let overview = runtime.query(Some("overview")).unwrap();
+    let brief = runtime.query(Some("brief")).unwrap();
+    let mut reduced = catalog();
+    reduced.remove("overview");
+    assert!(runtime.publish(reduced).unwrap());
+    assert!(runtime.validate_query(&overview).is_err());
+    assert!(runtime.validate_query(&brief).is_ok());
+    assert!(runtime.publish(catalog()).unwrap());
+    assert!(runtime.validate_query(&overview).is_err());
+    assert!(runtime.validate_query(&brief).is_ok());
+    runtime.0.write().unwrap().remove("recipes").unwrap();
+    assert!(runtime.validate_query(&brief).is_err());
+    assert!(runtime.query(Some("brief")).is_err());
+    assert!(runtime.query(None).is_ok());
+    assert!(runtime.validate_query(&plain).is_ok());
+    runtime.0.write().unwrap().remove("runs").unwrap();
+    assert!(runtime.validate_query(&plain).is_err());
 }
