@@ -214,3 +214,5 @@ python tests/runtime.py -v Runtime.test_transaction_lock Runtime.test_rebind_mov
 ```
 
 锁测试只在进程退出后的测试临时目录重置 .graph-transaction.lock，检查首次读取重新创建、已有内容保留、只读拒绝和恢复。业务文件单独比对。不要对实际任务目录做上述锁操作。Linux 的 Windows 目标 cargo check 不执行这些原生断言。
+
+[服务运行时设计与 Cordis 研究](docs/research/cordis-runtime.md) · 运行 `cargo test --locked` 验证依赖生命周期。当前服务在启动时加载运行记录和组合配置，修改文件后需重启。

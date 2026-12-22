@@ -1,0 +1,211 @@
+//! Process-local services. Mutations are serialized by the scope owner.
+use std::{any::Any, collections::BTreeMap, sync::Arc};
+
+type Value = Box<dyn Any + Send + Sync>;
+type Factory = Box<dyn Fn(&Bindings) -> Result<Value, String> + Send + Sync>;
+
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    Duplicate,
+    Missing,
+    Cycle,
+    Invalid,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum State {
+    Waiting(Vec<String>),
+    Ready,
+    Failed(String),
+}
+
+struct Instance {
+    // Field order matters: a service's Drop runs while its providers still live.
+    value: Value,
+    dependencies: Bindings,
+}
+
+#[derive(Clone)]
+pub struct Lease(Arc<Instance>);
+
+impl Lease {
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.0.value.downcast_ref()
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+pub struct Bindings(BTreeMap<String, Lease>);
+
+impl Bindings {
+    pub fn get<T: Any>(&self, name: &str) -> Result<&T, String> {
+        self.0
+            .get(name)
+            .and_then(Lease::get)
+            .ok_or_else(|| format!("missing or incompatible dependency: {name}"))
+    }
+}
+
+struct Entry {
+    needs: Vec<String>,
+    start: Factory,
+    active: Option<Lease>,
+    failure: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Scope {
+    entries: BTreeMap<String, Entry>,
+    order: Vec<String>,
+}
+
+impl Scope {
+    pub fn state(&self, name: &str) -> Option<State> {
+        let e = self.entries.get(name)?;
+        Some(if let Some(reason) = &e.failure {
+            State::Failed(reason.clone())
+        } else if e.active.is_some() {
+            State::Ready
+        } else {
+            State::Waiting(
+                e.needs
+                    .iter()
+                    .filter(|n| self.acquire(n).is_none())
+                    .cloned()
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn acquire(&self, name: &str) -> Option<Lease> {
+        self.entries.get(name)?.active.clone()
+    }
+
+    pub fn current(&self, name: &str, lease: &Lease) -> bool {
+        self.acquire(name).is_some_and(|active| active.same(lease))
+    }
+
+    pub fn register<T, F>(&mut self, name: &str, needs: &[&str], start: F) -> Result<(), Error>
+    where
+        T: Any + Send + Sync,
+        F: Fn(&Bindings) -> Result<T, String> + Send + Sync + 'static,
+    {
+        if self.entries.contains_key(name) {
+            return Err(Error::Duplicate);
+        }
+        if name.is_empty()
+            || needs
+                .iter()
+                .enumerate()
+                .any(|(i, n)| n.is_empty() || needs[..i].contains(n))
+        {
+            return Err(Error::Invalid);
+        }
+        self.entries.insert(
+            name.into(),
+            Entry {
+                needs: needs.iter().map(|s| s.to_string()).collect(),
+                start: Box::new(move |deps| start(deps).map(|v| Box::new(v) as Value)),
+                active: None,
+                failure: None,
+            },
+        );
+        // Missing providers are external to this sort until registered.
+        let mut order = Vec::new();
+        while order.len() < self.entries.len() {
+            let next = self.entries.iter().find(|(key, e)| {
+                !order.contains(*key)
+                    && e.needs
+                        .iter()
+                        .all(|n| !self.entries.contains_key(n) || order.contains(n))
+            });
+            let Some((key, _)) = next else {
+                self.entries.remove(name);
+                return Err(Error::Cycle);
+            };
+            order.push(key.clone());
+        }
+        self.order = order;
+        self.reconcile();
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<(), Error> {
+        let entry = self.entries.remove(name).ok_or(Error::Missing)?;
+        self.order.retain(|n| n != name);
+        drop(entry);
+        self.reconcile();
+        Ok(())
+    }
+
+    pub fn retry(&mut self, name: &str) -> Result<(), Error> {
+        let entry = self.entries.get_mut(name).ok_or(Error::Missing)?;
+        if entry.failure.take().is_none() {
+            return Err(Error::Invalid);
+        }
+        self.reconcile();
+        Ok(())
+    }
+
+    /// Validate and construct a replacement before publishing it. Failed
+    /// candidates leave the current provider and all consumers untouched.
+    pub fn update<T, F>(&mut self, name: &str, start: F) -> Result<(), String>
+    where
+        T: Any + Send + Sync,
+        F: Fn(&Bindings) -> Result<T, String> + Send + Sync + 'static,
+    {
+        let entry = self.entries.get_mut(name).ok_or("unknown service")?;
+        let old = entry.active.as_ref().ok_or("inactive service")?;
+        if !old.0.value.is::<T>() {
+            return Err("incompatible service type".into());
+        }
+        let dependencies = Bindings(old.0.dependencies.0.clone());
+        let value = Box::new(start(&dependencies)?);
+        entry.start = Box::new(move |deps| start(deps).map(|v| Box::new(v) as Value));
+        entry.active = Some(Lease(Arc::new(Instance {
+            value,
+            dependencies,
+        })));
+        self.reconcile();
+        Ok(())
+    }
+
+    fn reconcile(&mut self) {
+        for name in &self.order {
+            let entry = &self.entries[name];
+            if entry.failure.is_some() {
+                continue;
+            }
+            let bindings = entry
+                .needs
+                .iter()
+                .map(|n| self.acquire(n).map(|v| (n.clone(), v)))
+                .collect::<Option<BTreeMap<_, _>>>();
+            let entry = self.entries.get_mut(name).unwrap();
+            let Some(map) = bindings else {
+                entry.active = None;
+                continue;
+            };
+            if entry
+                .active
+                .as_ref()
+                .is_some_and(|old| map.iter().all(|(n, v)| old.0.dependencies.0[n].same(v)))
+            {
+                continue;
+            }
+            entry.active = None;
+            let dependencies = Bindings(map);
+            match (entry.start)(&dependencies) {
+                Ok(value) => {
+                    entry.active = Some(Lease(Arc::new(Instance {
+                        value,
+                        dependencies,
+                    })))
+                }
+                Err(error) => entry.failure = Some(error),
+            }
+        }
+    }
+}

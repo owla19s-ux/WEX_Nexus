@@ -5,6 +5,7 @@ mod identity;
 mod progress;
 mod sp;
 mod web;
+mod workspace;
 use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode, Uri},
@@ -19,9 +20,8 @@ use tokio::net::TcpListener;
 
 #[derive(Clone)]
 struct Server {
-    recipes: std::sync::Arc<composition::Catalog>,
+    runtime: std::sync::Arc<workspace::Runtime>,
     registry: std::sync::Arc<identity::Registry>,
-    runs: std::sync::Arc<Vec<Run>>,
     binary: Option<PathBuf>,
     access: Option<PathBuf>,
     owner: String,
@@ -193,19 +193,24 @@ type Reply<T> = Result<([(header::HeaderName, &'static str); 1], Json<T>), Error
 
 async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
     let owner = authenticate(&server, &headers, &uri)?;
+    let lease = server.runtime.acquire()?;
+    let workspace = lease
+        .get::<workspace::Workspace>()
+        .expect("registered workspace type");
     let policy = grants(&server).await?;
+    let _current = server.runtime.validate(&lease)?;
     let mut by_run = std::collections::BTreeMap::new();
     let mut recipes = std::collections::BTreeMap::new();
     let mut providers = std::collections::BTreeMap::new();
     let mut steps_by_run = std::collections::BTreeMap::new();
     let mut recipes_by_run = std::collections::BTreeMap::new();
-    for run in server.runs.iter() {
+    for run in workspace.runs.iter() {
         let actions = permitted(run, owner, policy.as_ref());
         if actions.is_empty() {
             continue;
         }
         let mut names = vec![];
-        for (name, recipe) in server.recipes.iter() {
+        for (name, recipe) in workspace.recipes.iter() {
             if recipe.allowed(&actions) {
                 names.push(name);
                 recipes.entry(name).or_insert_with(|| recipe.describe());
@@ -240,6 +245,10 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
 
 async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Observation> {
     let owner = authenticate(&server, &headers, &uri)?;
+    let lease = server.runtime.acquire()?;
+    let workspace = lease
+        .get::<workspace::Workspace>()
+        .expect("registered workspace type");
     // Static registry. No request text is joined onto a filesystem path.
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
@@ -256,7 +265,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         ),
         _ => return Err(unknown),
     };
-    let entry = server
+    let entry = workspace
         .runs
         .iter()
         .find(|r| r.id == reference)
@@ -268,7 +277,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     let (initial, actions) = grant(&server, entry, owner, operation).await?;
     let recipe = match parts.as_slice() {
         ["", "compositions", name, _] => {
-            let recipe = server
+            let recipe = workspace
                 .recipes
                 .get(*name)
                 .ok_or((StatusCode::NOT_FOUND, "unknown_composition"))?;
@@ -315,6 +324,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     if initial != grant(&server, entry, owner, operation).await?.0 {
         return Err((StatusCode::CONFLICT, "stale_response"));
     }
+    let _current = server.runtime.validate(&lease)?;
     identity_result?;
     let plan = result?;
     server.registry.bind(run, binding)?;
@@ -389,11 +399,10 @@ async fn main() -> std::io::Result<()> {
         env::var_os("NEXUS_RUNS").map(PathBuf::from),
     )?;
     let server = Server {
-        recipes: recipes.into(),
+        runtime: workspace::Runtime::new(runs, recipes)?.into(),
         registry: Default::default(),
         binary,
         access: env::var_os("NEXUS_ACCESS").map(PathBuf::from),
-        runs: runs.into(),
         owner: session("NEXUS_OWNER"),
         viewer: session("NEXUS_VIEWER"),
     };
