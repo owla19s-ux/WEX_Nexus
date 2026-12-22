@@ -7,14 +7,20 @@ use wex_nexus::runtime::{Lease, Scope, State};
 
 const UNAVAILABLE: Error = (StatusCode::SERVICE_UNAVAILABLE, "workspace_unavailable");
 
-pub struct Workspace {
+struct Workspace {
+    runs: Arc<Vec<Run>>,
+    recipes: Arc<Catalog>,
+}
+
+pub struct Discovery {
+    lease: Lease,
     pub runs: Arc<Vec<Run>>,
-    pub recipes: Arc<Catalog>,
+    pub recipes: Option<Arc<Catalog>>,
 }
 
 pub struct Query {
     runs: Lease,
-    recipe: Option<Arc<Recipe>>,
+    recipe: Result<Option<Arc<Recipe>>, Error>,
 }
 
 impl Query {
@@ -24,8 +30,8 @@ impl Query {
             .expect("registered runs type")
     }
 
-    pub fn recipe(&self) -> Option<&Recipe> {
-        self.recipe.as_deref()
+    pub fn recipe(&self) -> Result<Option<&Recipe>, Error> {
+        self.recipe.as_ref().map(Option::as_deref).map_err(|e| *e)
     }
 }
 
@@ -77,12 +83,27 @@ impl Runtime {
         Ok(services.into())
     }
 
-    pub fn acquire(&self) -> Result<Lease, Error> {
-        self.0
-            .read()
-            .map_err(|_| UNAVAILABLE)?
-            .acquire("workspace")
-            .ok_or(UNAVAILABLE)
+    pub fn acquire(&self) -> Result<Discovery, Error> {
+        let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
+        if let Some(lease) = scope.acquire("workspace") {
+            let workspace = lease.get::<Workspace>().ok_or(UNAVAILABLE)?;
+            return Ok(Discovery {
+                runs: workspace.runs.clone(),
+                recipes: Some(workspace.recipes.clone()),
+                lease,
+            });
+        }
+        // Only a missing catalog permits partial discovery. Do not mask
+        // failures of the aggregate service or the required run registry.
+        if scope.acquire("recipes").is_some() {
+            return Err(UNAVAILABLE);
+        }
+        let lease = scope.acquire("runs").ok_or(UNAVAILABLE)?;
+        Ok(Discovery {
+            runs: lease.get::<Arc<Vec<Run>>>().ok_or(UNAVAILABLE)?.clone(),
+            recipes: None,
+            lease,
+        })
     }
 
     pub fn publish(&self, mut catalog: Catalog) -> Result<bool, Error> {
@@ -110,17 +131,19 @@ impl Runtime {
     pub fn query(&self, name: Option<&str>) -> Result<Query, Error> {
         let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
         let runs = scope.acquire("runs").ok_or(UNAVAILABLE)?;
-        // Defer unknown-composition errors until the run has been authorized.
-        let recipe = match name {
-            Some(id) => scope
-                .acquire("recipes")
-                .ok_or(UNAVAILABLE)?
-                .get::<Arc<Catalog>>()
-                .ok_or(UNAVAILABLE)?
-                .get(id)
-                .cloned(),
-            None => None,
-        };
+        // Resolve against this snapshot, but surface lookup errors only after authorization.
+        let recipe = name
+            .map(|id| {
+                scope
+                    .acquire("recipes")
+                    .ok_or(UNAVAILABLE)?
+                    .get::<Arc<Catalog>>()
+                    .ok_or(UNAVAILABLE)?
+                    .get(id)
+                    .cloned()
+                    .ok_or((StatusCode::NOT_FOUND, "unknown_composition"))
+            })
+            .transpose();
         Ok(Query { runs, recipe })
     }
 
@@ -130,7 +153,7 @@ impl Runtime {
         if !guard.current("runs", &query.runs) {
             return Err(stale);
         }
-        if let Some(recipe) = &query.recipe {
+        if let Some(recipe) = query.recipe.as_ref().map_err(|e| *e)? {
             let active = guard.acquire("recipes").ok_or(stale)?;
             let current = active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?;
             if !current
@@ -144,9 +167,13 @@ impl Runtime {
     }
 
     // Hold only during synchronous publication, never during upstream I/O.
-    pub fn validate(&self, lease: &Lease) -> Result<RwLockReadGuard<'_, Scope>, Error> {
+    pub fn validate(&self, snapshot: &Discovery) -> Result<RwLockReadGuard<'_, Scope>, Error> {
         let guard = self.0.read().map_err(|_| UNAVAILABLE)?;
-        if !guard.current("workspace", lease) {
+        let current = match &snapshot.recipes {
+            Some(_) => guard.current("workspace", &snapshot.lease),
+            None => guard.current("runs", &snapshot.lease) && guard.acquire("recipes").is_none(),
+        };
+        if !current {
             return Err((StatusCode::CONFLICT, "stale_response"));
         }
         Ok(guard)
@@ -171,7 +198,9 @@ fn workspace_tracks_catalog_lifetime() {
     let next = runtime.acquire().unwrap();
     assert!(runtime.validate(&next).is_ok());
     runtime.0.write().unwrap().remove("recipes").unwrap();
-    assert_eq!(runtime.acquire().err(), Some(UNAVAILABLE));
+    let partial = runtime.acquire().unwrap();
+    assert!(partial.recipes.is_none());
+    assert!(runtime.validate(&partial).is_ok());
     let report = runtime.diagnostics().unwrap();
     assert_eq!(report["workspace"]["state"], "waiting");
     assert_eq!(
@@ -194,6 +223,7 @@ fn workspace_tracks_catalog_lifetime() {
         .register("recipes", &[], move |_| Ok(Arc::new(catalog())))
         .unwrap();
     assert!(runtime.validate(&next).is_err());
+    assert!(runtime.validate(&partial).is_err());
     assert!(runtime.validate(&runtime.acquire().unwrap()).is_ok());
 }
 
@@ -214,9 +244,90 @@ fn queries_follow_only_continuously_registered_dependencies() {
     assert!(runtime.validate_query(&brief).is_ok());
     runtime.0.write().unwrap().remove("recipes").unwrap();
     assert!(runtime.validate_query(&brief).is_err());
-    assert!(runtime.query(Some("brief")).is_err());
+    assert!(runtime.query(Some("brief")).unwrap().recipe().is_err());
     assert!(runtime.query(None).is_ok());
     assert!(runtime.validate_query(&plain).is_ok());
     runtime.0.write().unwrap().remove("runs").unwrap();
     assert!(runtime.validate_query(&plain).is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn discovery_survives_catalog_outage_without_expanding_access() {
+    use crate::{capabilities, status, Server};
+    use axum::{
+        extract::State,
+        http::{header, HeaderMap},
+    };
+    fn catalog() -> Catalog {
+        crate::composition::compile(include_bytes!("../compositions.json")).unwrap()
+    }
+    let runs = crate::source::load("fixtures".into(), None, None).unwrap();
+    let server = Server {
+        reload: None,
+        runtime: Arc::new(Runtime::new(runs, catalog()).unwrap()),
+        registry: Default::default(),
+        binary: None,
+        access: None,
+        owner: "owner".into(),
+        viewer: "viewer".into(),
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, "Bearer viewer".parse().unwrap());
+    let discover = || {
+        capabilities(
+            State(server.clone()),
+            headers.clone(),
+            "/capabilities".parse().unwrap(),
+        )
+    };
+    let call = |path: &str| {
+        status(
+            State(server.clone()),
+            headers.clone(),
+            path.parse().unwrap(),
+        )
+    };
+    let before = discover().await.unwrap().1 .0;
+    assert_eq!(before["runs"], serde_json::json!(["run-01"]));
+    assert!(before["compositions"]["overview"].is_object());
+    server.runtime.0.write().unwrap().remove("recipes").unwrap();
+    assert_eq!(
+        call("/compositions/overview/run-02").await.err(),
+        Some((StatusCode::FORBIDDEN, "denied"))
+    );
+    let partial = discover().await.unwrap().1 .0;
+    for key in [
+        "runs",
+        "providers",
+        "actions",
+        "actions_by_run",
+        "steps_by_run",
+    ] {
+        assert_eq!(partial[key], before[key]);
+    }
+    assert_eq!(partial["compositions"], serde_json::json!({}));
+    assert_eq!(
+        partial["compositions_by_run"],
+        serde_json::json!({"run-01":[]})
+    );
+    assert!(call("/progress/run-01").await.is_ok());
+    assert_eq!(
+        call("/progress/run-02").await.err(),
+        Some((StatusCode::FORBIDDEN, "denied"))
+    );
+    assert_eq!(
+        call("/compositions/overview/run-01").await.err(),
+        Some(UNAVAILABLE)
+    );
+    server
+        .runtime
+        .0
+        .write()
+        .unwrap()
+        .register("recipes", &[], |_| Ok(Arc::new(catalog())))
+        .unwrap();
+    assert_eq!(discover().await.unwrap().1 .0, before);
+    assert!(call("/compositions/overview/run-01").await.is_ok());
+    server.runtime.0.write().unwrap().remove("runs").unwrap();
+    assert_eq!(discover().await.err(), Some(UNAVAILABLE));
 }

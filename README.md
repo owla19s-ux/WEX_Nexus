@@ -88,7 +88,7 @@ OWNER 可用 `GET /runtime/services` 查看进程内服务。每项列出直接�
 
 `composition_reload` 表示本地组合文件的监听状态。默认是 `disabled`，启用后首次加载成功或最近一次检查通过为 `healthy`。若出现 `rejected`，检查文件是否可读、定义是否有效，以及是否复用了步骤不同的 ID。此时旧目录仍可用，修复后自动恢复。若出现 `stopped`，监听任务已退出，检查服务日志并重启。状态不代表外部数据源在线。
 
-同一会话可用 `GET /capabilities` 获取 runs 和 actions。runs 只列出本次授权的运行，actions 是获准动作的并集，actions_by_run 按运行列出获准动作。判断单项权限时使用 actions_by_run。providers 和 compositions_by_run 按可见运行列出来源类型和兼容组合。compositions 中的 signatures 按步骤声明输入、输出和所需权限。发现过程不启动 SP，也不保证目录、程序或队列此刻在线。每次实际调用仍单独鉴权。
+同一会话可用 `GET /capabilities` 获取 runs 和 actions。runs 只列出本次授权的运行，actions 是获准动作的并集，actions_by_run 按运行列出获准动作。判断单项权限时使用 actions_by_run。providers 和 compositions_by_run 按可见运行列出来源类型和兼容组合。compositions 中的 signatures 按步骤声明输入、输出和所需权限。组合目录服务离线时，仍列出已授权的运行、操作和基础步骤，命名组合列表为空。已获运行访问权限的组合调用此时返回 503，目录恢复后重新发现即可。运行登记服务离线时，发现接口返回 503。发现过程不启动 SP，也不保证目录、程序或队列此刻在线。每次实际调用仍单独鉴权。
 
 服务端从可信目录 NEXUS_FIXTURES（默认 fixtures）读取 a/layout.json 与 b/layout.json。
 只接受登记的运行引用。未认证返回 401，无权返回 403，未知引用返回 404，身份不符返回 409，格式错误返回 502，读取失败返回 503。

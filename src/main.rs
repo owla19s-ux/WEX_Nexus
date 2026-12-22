@@ -215,12 +215,9 @@ async fn diagnostics(State(server): State<Server>, headers: HeaderMap, uri: Uri)
 
 async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
     let owner = authenticate(&server, &headers, &uri)?;
-    let lease = server.runtime.acquire()?;
-    let workspace = lease
-        .get::<workspace::Workspace>()
-        .expect("registered workspace type");
+    let workspace = server.runtime.acquire()?;
     let policy = grants(&server).await?;
-    let _current = server.runtime.validate(&lease)?;
+    let _current = server.runtime.validate(&workspace)?;
     let mut by_run = std::collections::BTreeMap::new();
     let mut recipes = std::collections::BTreeMap::new();
     let mut providers = std::collections::BTreeMap::new();
@@ -232,7 +229,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
             continue;
         }
         let mut names = vec![];
-        for (name, recipe) in workspace.recipes.iter() {
+        for (name, recipe) in workspace.recipes.as_deref().into_iter().flatten() {
             if recipe.allowed(&actions) {
                 names.push(name);
                 recipes.entry(name).or_insert_with(|| recipe.describe());
@@ -289,9 +286,8 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         return Err(unknown);
     }
     let (initial, actions) = grant(&server, entry, owner, operation).await?;
-    let recipe = query.recipe();
-    if name.is_some() {
-        let definition = recipe.ok_or((StatusCode::NOT_FOUND, "unknown_composition"))?;
+    let recipe = query.recipe()?;
+    if let Some(definition) = recipe {
         if !definition.allowed(&actions) {
             return Err((StatusCode::FORBIDDEN, "denied"));
         }
