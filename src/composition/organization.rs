@@ -30,7 +30,14 @@ impl Context<'_> {
     }
 
     pub fn branch(&self, id: &str) -> Option<String> {
-        self.render(*self.recipe.branches.get(id)?.steps.get(2)?)
+        let recipe = self.recipe.branches.get(id)?;
+        match (recipe.strategy.execute)(&Context {
+            summary: self.summary,
+            recipe,
+        })? {
+            Output::Text(text) => Some(text),
+            _ => None,
+        }
     }
 }
 
@@ -38,6 +45,7 @@ impl Context<'_> {
 pub(super) struct Strategy {
     pub name: &'static str,
     pub inputs: Inputs,
+    pub produces_text: bool,
     pub execute: fn(&Context<'_>) -> Option<Output>,
 }
 
@@ -64,11 +72,13 @@ impl Registry {
         let mut registry = Self::default();
         registry.register(Strategy {
             name: "linear",
+            produces_text: false,
             inputs: Inputs::Pipeline,
             execute: linear,
         })?;
         registry.register(Strategy {
             name: "join",
+            produces_text: false,
             inputs: Inputs::Descriptions {
                 min: 2,
                 ordered: false,
@@ -77,6 +87,7 @@ impl Registry {
         })?;
         registry.register(Strategy {
             name: "report",
+            produces_text: true,
             inputs: Inputs::Descriptions {
                 min: 1,
                 ordered: true,
@@ -129,6 +140,7 @@ fn new_strategy_runs_without_a_dispatch_case() {
     assert!(compile_with(config, &registry).is_err());
     let first = Strategy {
         name: "first",
+        produces_text: true,
         inputs: Inputs::Descriptions {
             min: 1,
             ordered: true,

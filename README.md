@@ -99,7 +99,7 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 {"id":"report","label":"综合报告","steps":[{"join":["brief","alerts"]}]}
 ```
 
-`join` 必须是唯一指令，引用 2 到 16 个不同的线性说明组合。各分支须有相同的读取步骤，经过 summarize，最后执行 describe 或 exceptions。服务端按所有分支的权限进行发现和调用校验。每次请求只读取一次、计算一次摘要，再依次生成各分支的文本。响应中的 `status.summary` 是共享摘要，`status.branches` 按组合 ID 返回文本。发现信息及回执中的 `steps` 表示共享步骤，`branches` 列出各分支末步。分支定义换代会刷新汇合组合版本，改变分支集合或末步需使用新组合 ID。当前不支持跨运行汇合或嵌套 join。
+`join` 必须是唯一指令，引用 2 到 16 个不同的文本组合。各分支须有相同的读取步骤，线性分支经过 summarize，最后执行 describe 或 exceptions。服务端按所有分支的权限进行发现和调用校验。每次请求只读取一次、计算一次摘要，再依次生成各分支的文本。响应中的 `status.summary` 是共享摘要，`status.branches` 按组合 ID 返回文本。发现信息及回执中的 `steps` 表示共享步骤，`branches` 列出各分支末步。分支定义换代会刷新汇合组合版本，改变分支集合或末步需使用新组合 ID。当前不支持跨运行汇合或嵌套 join。
 
 ### 组织方式
 
@@ -112,7 +112,16 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 ]
 ```
 
-访问 `/compositions/digest/run-01`，`status.description` 会先列异常再列进度。report 接受 1 到 16 个不重复的线性说明组合，读取步骤须一致。join 不区分输入顺序。更换策略或修改 report 输入顺序需使用新的组合 ID。发现信息中的 `organization` 标明策略，非线性组合还在发现信息和回执中返回 `inputs` 与 `organization`。
+访问 `/compositions/digest/run-01`，`status.description` 会先列异常再列进度。report 接受 1 到 16 个不重复的文本组合，读取步骤须一致。join 不区分输入顺序。更换策略或修改 report 输入顺序需使用新的组合 ID。发现信息中的 `organization` 标明策略，非线性组合还在发现信息和回执中返回 `inputs` 与 `organization`。
+
+**复用报告**　`report` 输出一段文本，可继续作为其他 report 或 join 的输入。例如将下面的定义追加到含有 digest 和 brief 的数组中，调用 `/invoke/composition.bundle/1/run-01`，可同时获得完整报告和单独的进度说明。
+
+```json
+{"id":"bundle","label":"报告与进度","steps":[{"join":["digest","brief"]}]}
+```
+
+目录和回执中 `branches.digest` 为 `report`。各层复用同一次读取和摘要，按所有输入检查权限。任一内层配方换代会刷新依赖它的外层版本。加载时按依赖顺序编译，支持前向引用。组织策略最多嵌套 8 层，每个顶层组合展开后最多 128 个节点，包含根节点和线性输入，共享输入按出现次数计。循环、缺失输入、混用不同读取步骤、超限均拒绝加载。join 返回分支映射，不能作为文本输入。
+
 
 当前策略为进程内可信 Rust 函数，配置只引用已注册名称。策略在读取和汇总后运行，共用本次请求的摘要。核心检查全部分支权限并核对版本。暂不支持外部代码热加载、任意嵌套组织、跨来源调度或对策略代码的强制中断。
 

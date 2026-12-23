@@ -250,6 +250,9 @@ class Runtime(unittest.TestCase):
         config = self.root / "recipes.json"
         items = json.loads(Path("compositions.json").read_bytes())
         items.insert(0, dict(id="report", label="report", steps=[dict(join=["brief", "exceptions"])]))
+        items.insert(0, dict(id="bundle", label="bundle", steps=[dict(join=["digest", "brief"])]))
+        items.insert(1, dict(id="digest", label="digest",
+                             steps=[dict(organize="report", inputs=["exceptions", "brief"])]))
         config.write_text(json.dumps(items))
         access = self.root / "access.json"
         access.write_text(json.dumps({"run-01": dict(generation=1, owner=True,
@@ -279,6 +282,15 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
                 single = self.query(client, "/compositions/" + name + "/run-01", api.OWNER)
                 self.assertEqual(single["status"]["description"], text)
                 self.assertEqual(single["status"]["summary"], result["status"]["summary"])
+            bundle = "/invoke/composition.bundle/1/run-01"
+            self.query(client, bundle, api.VIEWER, 403)
+            nested = self.query(client, bundle, api.OWNER)
+            self.assertEqual(len(calls.read_text().splitlines()), 4)
+            self.assertEqual(nested["composition"]["branches"]["digest"], "report")
+            texts = result["status"]["branches"]
+            self.assertEqual(nested["status"]["branches"]["digest"],
+                             items[-1]["label"] + "：" + texts["exceptions"] + "\n" +
+                             items[-2]["label"] + "：" + texts["brief"])
             items[-1]["label"] = "updated"
             config.write_text(json.dumps(items))
             deadline = time.monotonic() + 4
@@ -289,7 +301,11 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
                            "X-Nexus-Composition-Revision": first["revision"]})
             response = client.getresponse()
             self.assertEqual(response.status, 409, response.read())
-            self.assertEqual(len(calls.read_text().splitlines()), 3)
+            client.request("GET", bundle, headers={"Authorization": f"Bearer {api.OWNER}",
+                           "X-Nexus-Composition-Revision": nested["composition"]["revision"]})
+            response = client.getresponse()
+            self.assertEqual(response.status, 409, response.read())
+            self.assertEqual(len(calls.read_text().splitlines()), 4)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_provider_restart_rejects_pending_request(self):

@@ -108,6 +108,7 @@ impl Definition {
 
 pub struct Recipe {
     strategy: Strategy,
+    expanded: usize,
     inputs: Vec<String>,
     pub(crate) revision: String,
     pub(crate) id: String,
@@ -189,6 +190,7 @@ fn compile_with(bytes: &[u8], registry: &Registry) -> io::Result<Catalog> {
         }
         let recipe = Recipe {
             strategy: linear,
+            expanded: 1,
             inputs: vec![],
             id: id.clone(),
             label: definition.label.clone(),
@@ -214,52 +216,67 @@ fn compile_with(bytes: &[u8], registry: &Registry) -> io::Result<Catalog> {
         }
         catalog.insert(recipe.id.clone(), Arc::new(recipe));
     }
-    // Only complete linear description pipelines may participate. They all
-    // consume the same authorized reading and share the summary by construction.
-    for (id, definition) in &indexed {
-        let Some((name, names)) = definition.organization() else {
-            continue;
-        };
-        let strategy = registry.get(name)?;
-        let Inputs::Descriptions { min, ordered } = strategy.inputs else {
-            return Err(invalid());
-        };
-        if !(min.max(1)..=16).contains(&names.len()) {
-            return Err(invalid());
+    // Compile one dependency layer at a time. All branches consume the same
+    // reading. Bound expanded work as well as depth for shared subgraphs.
+    for _ in 0..8 {
+        let ready: Vec<_> = indexed
+            .iter()
+            .filter_map(|(id, d)| {
+                let (name, names) = d.organization()?;
+                (!catalog.contains_key(id) && names.iter().all(|n| catalog.contains_key(n)))
+                    .then_some((id, name, names))
+            })
+            .collect();
+        if ready.is_empty() {
+            break;
         }
-        let mut branches = BTreeMap::new();
-        let mut steps = Vec::new();
-        for name in names {
-            let branch = catalog.get(name).ok_or_else(invalid)?;
-            let [read, Step::Summarize, Step::Describe | Step::Exceptions] =
-                branch.steps.as_slice()
-            else {
+        for (id, name, names) in ready {
+            let strategy = registry.get(name)?;
+            let Inputs::Descriptions { min, ordered } = strategy.inputs else {
                 return Err(invalid());
             };
-            if steps.is_empty() {
-                steps = vec![*read, Step::Summarize];
-            }
-            if steps[0] != *read || branches.insert(name.clone(), branch.clone()).is_some() {
+            if !(min.max(1)..=16).contains(&names.len()) {
                 return Err(invalid());
             }
+            let mut branches = BTreeMap::new();
+            let mut steps = Vec::new();
+            let mut expanded = 1;
+            for name in names {
+                let branch = catalog.get(name).ok_or_else(invalid)?;
+                expanded += branch.expanded;
+                if expanded > 128 || branch.text_output().is_none() {
+                    return Err(invalid());
+                }
+                let read = &branch.steps[0];
+                if steps.is_empty() {
+                    steps = vec![*read, Step::Summarize];
+                }
+                if steps[0] != *read || branches.insert(name.clone(), branch.clone()).is_some() {
+                    return Err(invalid());
+                }
+            }
+            catalog.insert(
+                id.clone(),
+                Arc::new(Recipe {
+                    strategy,
+                    expanded,
+                    inputs: if ordered {
+                        names.to_vec()
+                    } else {
+                        branches.keys().cloned().collect()
+                    },
+                    id: id.clone(),
+                    label: indexed[id].label.clone(),
+                    steps,
+                    revision: revision()?,
+                    dependencies: vec![],
+                    branches,
+                }),
+            );
         }
-        catalog.insert(
-            id.clone(),
-            Arc::new(Recipe {
-                strategy,
-                inputs: if ordered {
-                    names.to_vec()
-                } else {
-                    branches.keys().cloned().collect()
-                },
-                id: id.clone(),
-                label: definition.label.clone(),
-                steps,
-                revision: revision()?,
-                dependencies: vec![],
-                branches,
-            }),
-        );
+    }
+    if catalog.len() != indexed.len() {
+        return Err(invalid());
     }
     Ok(catalog)
 }
@@ -271,7 +288,13 @@ fn revision() -> io::Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-pub type PlanKey = (&'static str, Vec<Step>, Vec<(String, Step)>);
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum TextOutput {
+    Step(Step),
+    Strategy(&'static str),
+}
+pub type PlanKey = (&'static str, Vec<Step>, Vec<(String, TextOutput)>);
 
 #[derive(Serialize)]
 pub struct Receipt {
@@ -285,14 +308,26 @@ pub struct Receipt {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     uses: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    branches: BTreeMap<String, Step>,
+    branches: BTreeMap<String, TextOutput>,
 }
 
 impl Recipe {
-    fn outputs(&self) -> BTreeMap<String, Step> {
+    fn text_output(&self) -> Option<TextOutput> {
+        if self.strategy.produces_text {
+            Some(TextOutput::Strategy(self.strategy.name))
+        } else if let [_, Step::Summarize, step @ (Step::Describe | Step::Exceptions)] =
+            self.steps.as_slice()
+        {
+            Some(TextOutput::Step(*step))
+        } else {
+            None
+        }
+    }
+
+    fn outputs(&self) -> BTreeMap<String, TextOutput> {
         self.branches
             .iter()
-            .map(|(id, r)| (id.clone(), r.steps[2]))
+            .map(|(id, r)| (id.clone(), r.text_output().expect("validated description")))
             .collect()
     }
 
@@ -302,7 +337,14 @@ impl Recipe {
             self.steps.clone(),
             self.inputs
                 .iter()
-                .map(|id| (id.clone(), self.branches[id].steps[2]))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        self.branches[id]
+                            .text_output()
+                            .expect("validated description"),
+                    )
+                })
                 .collect(),
         )
     }
@@ -446,6 +488,42 @@ mod tests {
         assert!(compile(&serde_json::to_vec(&chain).unwrap()).is_ok());
         chain[0]["steps"] = json!([{"use":"c1"}]);
         assert!(compile(&serde_json::to_vec(&chain).unwrap()).is_err());
+    }
+
+    #[test]
+    fn reports_compose_only_with_bounded_text_inputs() {
+        let mut definitions = vec![
+            json!({"id":"base","label":"base","steps":["read-counts","summarize","describe"]}),
+        ];
+        let report = |id: String, inputs: Vec<String>| json!({"id":id,"label":id,"steps":[{"organize":"report","inputs":inputs}]});
+        let valid = |items: &[Value]| compile(&serde_json::to_vec(items).unwrap()).is_ok();
+        let mut previous = "base".to_string();
+        for level in 1..=9 {
+            let id = format!("r{level}");
+            definitions.push(report(id.clone(), vec![previous]));
+            previous = id;
+            assert_eq!(valid(&definitions), level <= 8);
+        }
+        definitions.truncate(1);
+        definitions.push(report("a".into(), vec!["b".into()]));
+        definitions.push(report("b".into(), vec!["a".into()]));
+        assert!(!valid(&definitions));
+        definitions.truncate(1);
+        definitions.push(report("a".into(), vec!["base".into()]));
+        definitions.push(json!({"id":"j","label":"j","steps":[{"join":["base","a"]}]}));
+        assert!(valid(&definitions));
+        definitions.push(report("bad".into(), vec!["j".into()]));
+        assert!(!valid(&definitions));
+        definitions.truncate(1);
+        let mut inputs = vec!["base".to_string()];
+        for level in 1..=7 {
+            let pair = vec![format!("a{level}"), format!("b{level}")];
+            for id in &pair {
+                definitions.push(report(id.clone(), inputs.clone()));
+            }
+            inputs = pair;
+            assert_eq!(valid(&definitions), level <= 6);
+        }
     }
 
     #[test]
