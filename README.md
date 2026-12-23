@@ -157,7 +157,12 @@ OWNER 可用 `GET /runtime/services` 查看进程内服务。每项列出直接�
 GET /invoke/progress.summary/1/run-01 HTTP/1.1
 Authorization: Bearer <session>
 X-Nexus-Generation: static
+X-Nexus-Binding: <binding-from-catalog>
 ```
+
+`X-Nexus-Binding` 是目录返回的不透明实例标识，覆盖数据提供者和计算实现。请用条目给出的值替换示例中的占位符。提供者卸载再恢复、计算实现切换再切回或服务重启后，旧标识均会失效。其他数据提供者的独立重载不影响本项。标识不授予访问权限。
+
+直接读取为兼容旧客户端允许省略此头，此时按请求到达时的实例执行。方案预检和提交要求每一项携带目录给出的完整请求头，缺少实例标识返回 400。携带旧标识访问已恢复的能力返回 409，需重新发现、核对并重新申请。不要通过删除请求头重试过期调用。
 
 输入 PopulationReading 由服务端从指定运行读取，客户端不传文件路径或数据正文。结果格式与 `/progress`、`/read-counts` 对应。版本不存在返回 404，撤权返回 403，所传代次不匹配返回 409。目录不授予执行权限，也不保证数据源当前在线。
 
@@ -188,7 +193,7 @@ X-Nexus-Generation: static
 将目录条目的 `request` 对象按计划顺序放进 `calls` 数组，使用本次会话的 Authorization 头向 `POST /plans/validate` 提交 application/json。下面是未启用动态授权时的单项示例。
 
 ```json
-{"calls":[{"method":"GET","path":"/invoke/progress.summary/1/run-01","headers":{"X-Nexus-Generation":"static"}}]}
+{"calls":[{"method":"GET","path":"/invoke/progress.summary/1/run-01","headers":{"X-Nexus-Generation":"static","X-Nexus-Binding":"<binding-from-catalog>"}}]}
 ```
 
 一次接受 1 到 32 项，正文最多 32 KiB。任何一项不可见或不可用返回 403，版本头不匹配返回 409，不返回部分结果。成功时 `calls` 为服务端重新生成的完整条目，保留顺序和重复项。`executed` 和 `authorization_granted` 均为 false。预检不读取业务数据、不启动外部程序、不保存方案，也不代表用户已批准或保证后续调用成功。实际调用仍逐项重新鉴权。

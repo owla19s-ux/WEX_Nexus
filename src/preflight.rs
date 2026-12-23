@@ -107,6 +107,8 @@ struct Call {
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Pins {
+    #[serde(rename = "X-Nexus-Binding")]
+    binding: String,
     #[serde(rename = "X-Nexus-Generation")]
     generation: String,
     #[serde(
@@ -262,7 +264,7 @@ async fn resolve(
         let actions = permitted(&bound.run, owner, policy.as_ref());
         let grant = policy.as_ref().and_then(|p| p.get(&run.id));
         let generation = generation_token(grant);
-        let (published, required) = if let Some(id) = name.strip_prefix("composition.") {
+        let (mut published, required) = if let Some(id) = name.strip_prefix("composition.") {
             let recipe = workspace
                 .recipes
                 .get(id)
@@ -279,6 +281,7 @@ async fn resolve(
                 .ok_or(denied)?;
             (entry, crate::Rights::from([op]))
         };
+        bound.pin(contracts, &mut published);
         if published["request"]["headers"] != json!(call.headers) {
             return Err((StatusCode::CONFLICT, "stale_response"));
         }
@@ -587,6 +590,10 @@ pub async fn execute(
             headers.insert(
                 "x-nexus-generation",
                 call.headers.generation.parse().map_err(|_| STALE)?,
+            );
+            headers.insert(
+                "x-nexus-binding",
+                call.headers.binding.parse().map_err(|_| STALE)?,
             );
             if let Some(revision) = &call.headers.revision {
                 headers.insert(

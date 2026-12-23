@@ -42,7 +42,14 @@ impl Query {
     }
 }
 
+#[derive(Clone)]
+struct Adapter {
+    provider: Arc<Provider>,
+    revision: String,
+}
+
 pub struct BoundRun {
+    revision: String,
     pub run: Run,
     lease: Lease,
 }
@@ -55,7 +62,8 @@ impl BoundRun {
     pub fn acquire(scope: &Scope, registration: &Run) -> Option<Self> {
         let name = registration.provider.name;
         let lease = scope.acquire(&provider_key(name))?;
-        let provider = lease.get::<Arc<Provider>>()?;
+        let adapter = lease.get::<Adapter>()?;
+        let provider = &adapter.provider;
         if provider.name != name {
             return None;
         }
@@ -63,7 +71,19 @@ impl BoundRun {
             provider: provider.clone(),
             ..registration.clone()
         };
-        Some(Self { run, lease })
+        Some(Self {
+            run,
+            revision: adapter.revision.clone(),
+            lease,
+        })
+    }
+
+    pub fn binding(&self, api: &crate::contracts::Api) -> String {
+        format!("{}.{}", self.revision, api.revision)
+    }
+
+    pub fn pin(&self, api: &crate::contracts::Api, entry: &mut serde_json::Value) {
+        entry["request"]["headers"]["X-Nexus-Binding"] = self.binding(api).into();
     }
 
     pub fn validate(&self, scope: &Scope) -> Result<(), Error> {
@@ -89,7 +109,10 @@ impl Runtime {
         for run in runs.iter() {
             let key = provider_key(run.provider.name);
             if scope.state(&key).is_none() {
-                let provider = run.provider.clone();
+                let provider = Adapter {
+                    provider: run.provider.clone(),
+                    revision: crate::revision()?,
+                };
                 scope
                     .register(&key, &[], move |_| Ok(provider.clone()))
                     .map_err(invalid)?;
@@ -165,11 +188,27 @@ impl Runtime {
         }
         // Provider roots have no dependencies. Validate the complete list before
         // changing membership, and preserve leases for unchanged roots.
+        // Allocate revisions before changing membership so entropy failure is atomic.
+        let mut additions = BTreeMap::new();
+        for (&name, provider) in &providers {
+            if enabled.contains(name) && scope.state(&provider_key(name)).is_none() {
+                additions.insert(
+                    name,
+                    Adapter {
+                        provider: provider.clone(),
+                        revision: crate::revision()?,
+                    },
+                );
+            }
+        }
         let mut changed = false;
-        for (name, provider) in providers {
+        for name in providers.keys().copied() {
             let key = provider_key(name);
             match (enabled.contains(name), scope.state(&key).is_some()) {
-                (true, false) => scope.register(&key, &[], move |_| Ok(provider.clone())),
+                (true, false) => {
+                    let adapter = additions.remove(name).ok_or_else(invalid)?;
+                    scope.register(&key, &[], move |_| Ok(adapter.clone()))
+                }
                 (false, true) => scope.remove(&key),
                 _ => continue,
             }
@@ -613,7 +652,10 @@ async fn provider_restart_isolated_by_service_instance() {
         call(true, "/progress/run-01").await.err(),
         Some((StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable"))
     );
-    let adapter = old.run.provider.clone();
+    let adapter = Adapter {
+        provider: old.run.provider.clone(),
+        revision: crate::revision().unwrap(),
+    };
     runtime
         .scope
         .write()
@@ -628,6 +670,14 @@ async fn provider_restart_isolated_by_service_instance() {
         );
         assert!(counts.validate(&current).is_ok());
     }
-    assert_eq!(discover().await.unwrap().1 .0, before);
+    let after = discover().await.unwrap().1 .0;
+    assert_ne!(
+        after["contracts_by_run"]["run-01"],
+        before["contracts_by_run"]["run-01"]
+    );
+    assert_eq!(
+        after["contracts_by_run"]["run-03"],
+        before["contracts_by_run"]["run-03"]
+    );
     assert!(call(true, "/progress/run-01").await.is_ok());
 }

@@ -60,6 +60,7 @@ fn permitted(selected: &Selected, actions: &[Operation]) -> bool {
 
 // Immutable compute scope. Data provider lifetimes remain in the workspace.
 pub struct Api {
+    pub revision: String,
     pub primary: bool,
     catalog: Catalog,
     scope: Scope,
@@ -119,6 +120,7 @@ impl Api {
                 .map_err(|_| io::Error::other("contract publication failed"))?;
         }
         Ok(Self {
+            revision: crate::revision()?,
             primary,
             catalog,
             scope,

@@ -198,7 +198,7 @@ fn compile_with(bytes: &[u8], registry: &Registry) -> io::Result<Catalog> {
             id: id.clone(),
             label: definition.label.clone(),
             steps,
-            revision: revision()?,
+            revision: crate::revision()?,
             branches: BTreeMap::new(),
             dependencies: chain
                 .iter()
@@ -272,7 +272,7 @@ fn compile_with(bytes: &[u8], registry: &Registry) -> io::Result<Catalog> {
                     id: id.clone(),
                     label: indexed[id].label.clone(),
                     steps,
-                    revision: revision()?,
+                    revision: crate::revision()?,
                     dependencies: vec![],
                     branches,
                 }),
@@ -321,13 +321,6 @@ pub fn link_dependencies(catalog: &mut Catalog) {
         }
         catalog.insert(id, Arc::new(linked));
     }
-}
-
-fn revision() -> io::Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|_| io::Error::other("cannot allocate composition revision"))?;
-    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]

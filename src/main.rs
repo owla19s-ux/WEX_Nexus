@@ -56,6 +56,13 @@ struct Observation {
     status: Value,
 }
 
+fn revision() -> std::io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| std::io::Error::other("cannot allocate instance revision"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
 type Error = (StatusCode, &'static str);
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -316,6 +323,9 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
             continue;
         }
         if !published.is_empty() {
+            for entry in &mut published {
+                bound.pin(&contracts, entry);
+            }
             contracts_by_run.insert(&run.id, published);
         }
         generations.insert(&run.id, generation);
@@ -426,6 +436,11 @@ async fn invoke(
     let active = bound.as_ref().map_err(|e| *e)?;
     let generation = generation_token(initial.as_ref());
     check_version(&headers, "x-nexus-generation", Some(&generation))?;
+    check_version(
+        &headers,
+        "x-nexus-binding",
+        Some(&active.binding(&contracts)),
+    )?;
     check_version(
         &headers,
         "x-nexus-composition-revision",

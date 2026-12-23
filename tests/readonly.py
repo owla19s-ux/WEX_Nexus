@@ -179,12 +179,21 @@ class ReadOnly(unittest.TestCase):
             response = client.getresponse()
             self.assertEqual(response.status, 200, response.read())
             switch("false", False)
-            self.assertEqual(snapshot(), (calls, expected))
+            fallback, results = snapshot()
+            self.assertEqual(results, expected)
+            self.assertNotEqual(fallback, calls)
+            self.preflight(client, calls, 409)
             switch("{}", False, "rejected")
-            self.assertEqual(snapshot(), (calls, expected))
+            self.assertEqual(snapshot(), (fallback, expected))
             switch("true", True)
             self.query(client, base + "/execute", VIEWER, 409, "POST")
-            self.assertEqual(snapshot(), (calls, expected))
+            restored, results = snapshot()
+            self.assertEqual(results, expected)
+            self.assertNotIn(restored, [calls, fallback])
+            for old in calls + fallback:
+                client.request("GET", old["path"], headers={**old["headers"], "Authorization": f"Bearer {VIEWER}"})
+                response = client.getresponse()
+                self.assertEqual(response.status, 409, response.read())
 
     def test_local_provider_selection(self):
         config = self.root / "providers.json"
@@ -258,7 +267,8 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(len(advanced), 2)
             for item in advanced:
                 request = item["request"]
-                self.assertEqual(request["headers"], {"X-Nexus-Generation": "13"})
+                self.assertEqual(request["headers"]["X-Nexus-Generation"], "13")
+                self.assertIn("X-Nexus-Binding", request["headers"])
                 self.assertEqual(item["effect"], "read-only")
                 self.assertNotIn("population", json.dumps(item))
                 client.request(request["method"], request["path"], headers={
@@ -395,6 +405,12 @@ class ReadOnly(unittest.TestCase):
             self.query(client, status, PLANNER, 409)
             self.query(client, status, PLANNER, 404)
             self.query(client, execute, PLANNER, 409, "POST")
+            self.preflight(client, calls, 409, PLANNER, "/plans/prepare")
+            client.request("GET", calls[0]["path"], headers={**calls[0]["headers"], "Authorization": f"Bearer {VIEWER}"})
+            response = client.getresponse()
+            self.assertEqual(response.status, 409, response.read())
+            catalog = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]
+            calls = [catalog["run-01"][0]["request"]]
             self.assertEqual(len(self.query(client, approved(), PLANNER, 200, "POST")["results"]), 1)
 
     def test_one_shot_batch(self):
@@ -570,6 +586,14 @@ class ReadOnly(unittest.TestCase):
             items = self.query(client, "/capabilities/all", VIEWER)["contracts_by_run"]["run-01"]
             calls = [i["request"] for i in items]
             self.assertEqual(self.preflight(client, calls)["calls"], items)
+            legacy = dict(calls[0]["headers"])
+            del legacy["X-Nexus-Binding"]
+            self.preflight(client, [dict(calls[0], headers=legacy)], 400)
+            stale = dict(legacy, **{"X-Nexus-Binding": "stale"})
+            self.preflight(client, [dict(calls[0], headers=stale)], 409)
+            client.request("GET", calls[0]["path"], headers={**stale, "Authorization": f"Bearer {VIEWER}"})
+            response = client.getresponse()
+            self.assertEqual(response.status, 409, response.read())
             self.preflight(client, calls, 401, token="invalid")
             self.preflight(client, [], 400)
             self.preflight(client, calls[:1] * 33, 400)
