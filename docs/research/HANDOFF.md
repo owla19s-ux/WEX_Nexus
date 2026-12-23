@@ -1,39 +1,51 @@
-# WEX_Nexus 开发交接
+# WEX_Nexus 服务端接手现场
 
-新对话从这里开始。仓库为 [owla19s-ux/WEX_Nexus](https://github.com/owla19s-ux/WEX_Nexus)，初始分支 main。先查看远端最新提交、本地修改、开放 PR 和在途工作，再读[设计底稿 v0.3](../WEX_Nexus-design-intent.md)和[首轮研究](first-integration.md)。不要依赖旧对话、临时文件或其他仓库的施工指令。
+先读[仓库开发规则](../../AGENTS.md)。工作分支为 `nexus/readonly-prototype`。从这里定位代码和测试，使用 Git 核对其后的改动。旧版交接中的逐次验收记录保留在[历史快照](https://github.com/owla19s-ux/WEX_Nexus/blob/8719c00af7183cf1def6758ce247def43c9f60ea/docs/research/HANDOFF.md)。
 
-## 已完成和未完成
+## 先跑通一条路径
 
-- 远端 main 核对到 3411dbb。工作分支 nexus/readonly-prototype。da23bb0、f429fde 建立初版合成只读原型及交接。原始沙箱禁止监听，允许回环后通过。
-- c0688a8 接入 WEX-SP prototype/rust-parity fb6ebab 真实 CLI，支持固定 layout、单成员 demo 队列、局部窗口。711e5dd 增加 /progress 固定组合与可选动态撤权。读取前后比较人工维护的授权代次，未配置时不能识别换代。仅用可信小目录，标记不能证明完整副本的身份。
-- 13c0541 在[隔离测试](../../tests/runtime.py)中验证 SQLite 先登记后派发。首次 3/4，同键重放仍 3/4，新指令到 4/4。另一个目录模拟派发后未记录回执，重试和继续均不再派发。未解决外部写入归属，不向服务增加写入口。
-- [复现命令](../../README.md#复现-linux-验收)在 Linux 通过。构建、格式、Clippy、2 个 Rust 测试、4 个合成 HTTP 测试、4 个运行时测试（2 个真实 SP、2 个 POSIX 替身）。SP 构建产物位于 wex-server/target/debug，首次按默认 target/debug 查找失败，已改正。只读前后业务文件内容一致，.graph-transaction.lock 前后均未出现。Windows 尚未实测。
-- e5cc5cf 增加 [WEX_1 本机只读对照页](../../README.md#网页对照)，路径 /。手动刷新时重新鉴权，断开清除数据。Linux 全量复跑通过，原 10 个测试加 2 个 [Chromium 测试](../../tests/web.py)。真实 SP 对照始终为 3/4、0/4，反复刷新、关闭重开后业务文件一致。文件替身覆盖桌面和窄屏、撤权、来源离线和恢复。未做主动推送撤权。
-- 48377d0 增加按需局部批次查询。真实 SP 浏览器复测通过，序号 0 所在批次已归档，序号 3 尚未提交，计划仍为 3/4。合成模式隐藏局部入口。
-- 8c55bc3 增加[原生 Windows 验收入口](../../README.md#windows-原生验收)，仅手动运行。当前 Linux 上 Nexus 的 `cargo check --locked --target x86_64-pc-windows-msvc --all-targets` 与 SP 同目标的 `cargo check --locked --target x86_64-pc-windows-msvc -p wex-runtime` 通过。未运行 Windows 进程或 Actions。
-- 1613d0b 网页按需观察单成员 demo 队列。校验归档、阻塞与成员一致，拒绝多成员或错配。Linux 复跑格式、Clippy、构建及 14 项测试通过（Rust 2、合成 HTTP 4、运行时 6、浏览器 2）。真实 SP 覆盖未阻塞、队列缺失、Linux 无事务锁文件；阻塞和矛盾结果使用替身。
-- 9c054a9 修复[计划与详情跨代混用](../../README.md#关联计划与详情)。真实 SP 浏览器测试先复现旧页面在换代后得到 200，再验证队列和窗口均返回 409、清空并可刷新恢复。替身覆盖执行中标记变化、撤权与进程失败同时发生。Linux 全量 16 项通过（Rust 2、合成 HTTP 4、运行时 7、浏览器 3），格式、Clippy、构建及 Windows MSVC 目标检查通过。仍需人工维护代次，同代次不保证进度快照一致。
-- 27d3da0 [目录身份与显式接回](../../README.md#移动后接回原运行)。曾复现相同标记的完整副本返回 200，当前进程首次成功读取后保留目录句柄，副本改为 409。真实 SP 覆盖迁移、提高代次接回、重启沿用新路径和业务文件不变。Linux 19 项通过（Rust 2、合成 HTTP 6、运行时 8、浏览器 3），格式、Clippy、构建和 Windows MSVC 目标检查通过。原生 Windows 手动工作流已加入迁移测试，尚未执行。句柄不跨重启，首次读取前仍依赖可信登记。
-- 下一步优先取得 Windows 原生锁验收结果。扩大队列范围前逐项核权。暂无通用组合编辑器或生产写接口。旧版实验不计入 Nexus 验收。
+假设用户希望 AI 汇总一次运行的进度，再调用一个已有组合。用 [tests/readonly.py](../../tests/readonly.py) 的合成样例复现，无需真实模型或 SP。
 
-## 已明确的产品方向
+```sh
+cargo build --locked
+python3 tests/readonly.py -v -k planner
+python3 tests/readonly.py -v -k one_shot_batch
+```
 
-优先独立服务端，Rust 优先，允许其他语言辅助。核心自主维护。DSH 可借鉴依赖就绪、注册撤销和资源释放，不直接引用、复制或引入 DSH 和 Cordis。第三方插件后置。WEX_1 前期和长期均可用网页交互。WEX-SP 作为第一个能力提供方，维持原有独立运行方式。旧版 WEXPCeasy 的需求保留作参考，避免把完整客户端当作本轮前置。
+1. PLANNER 调用 `GET /capabilities/all`。按 `contracts_by_run` 选择同一运行可见的 `progress.summary` 和 `composition.overview`，保留每项完整的 `request`。该角色的权限上限为 VIEWER，不能直接读取数据。
+2. 把请求按顺序放入 `calls`。访问 `POST /plans/validate` 只预检，不保存、不授权、不启动来源。需要审批时向 `POST /plans/prepare` 提交方案，取得 id。重复项保留，上一项的响应不会自动成为下一项输入。
+3. 独立 APPROVER 用 `GET /plans/{id}/review` 取得服务端保存的内容。用户确认后用返回的确认值批准，也可拒绝。原申请身份才能执行该批次。审批默认关闭，配置和请求格式见[接口说明](../../README.md#独立确认与只读批量执行)。
+4. 执行前和每项完成后复核全批。若读取第二项时第一项被撤权，不能返回部分数据，也不能启动第三项。见 [tests/runtime.py](../../tests/runtime.py) 的 `test_revoke_earlier_batch_item`。方案只在内存中保存，进入执行即消耗。OWNER、VIEWER 仍可直接读取获准资源。
 
-“自由格子”表达的是已有能力可按参数与关系组合，组合也能再次使用。统一外部交互的具体方法仍待验证。界面移动、资源引用、数据流、触发执行和授权需要分开。一个长期任务可含多次运行，一次运行可有多条指令。基础机制搜索留给用户电脑批量做，GPT 侧只用小型合成验证，避免长跑和无关重构。
+这条路径验证服务端协议。仓库尚未接入真实模型或用户审批界面，也没有通用第三方插件加载器。
 
-## 后续研究（不进入施工队列）
+## 改动落在哪里
 
-[基础机制与大规模实验](sandbox-backlog.md)留给用户安排的本地 WEX-SP。当前开发不以找到最小机制集合为前提。
+| 要解决的问题 | 先读的实现 | 验证入口 |
+|---|---|---|
+| 依赖就绪、隔离、撤销、在途资源释放 | [runtime.rs](../../src/runtime.rs) 的 Scope 和租约 | [lifecycle.rs](../../tests/lifecycle.rs) |
+| 同契约多个候选、固定绑定、嵌套组合替代、循环 | [capability.rs](../../src/capability.rs) 的 Plan 与 Binding | [resolution.rs](../../tests/resolution.rs) |
+| 哪些能力对外可见，如何隐藏内部步骤 | [catalog.rs](../../src/capability/catalog.rs) 的 publish、discover、bind | [catalog 测试](../../tests/catalog.rs) |
+| HTTP 契约、运行授权及实际分派 | [contracts.rs](../../src/contracts.rs) 的 ROUTES 和 Api，再跟踪 [main.rs](../../src/main.rs) 的 capabilities、invoke | readonly.py 的 mixed_preflight、cross_provider |
+| 命名组合、步骤类型、修订变化 | [compositions.json](../../compositions.json)、[composition.rs](../../src/composition.rs)、[reload.rs](../../src/reload.rs) | runtime.py 的 live_composition_reload |
+| 来源隔离、卸载恢复、目录身份 | [workspace.rs](../../src/workspace.rs)、[source.rs](../../src/source.rs)、[identity.rs](../../src/identity.rs) | readonly.py 的 local_provider_selection、planner |
+| 预检与执行是否一致、审批能否重放 | [preflight.rs](../../src/preflight.rs) 的 resolve、Checked::current、execute | readonly.py 的 one_shot_batch、preflight_never_runs_provider |
 
-## 施工顺序建议
+## 收到“继续”时如何选下一步
 
-1. 建最小 Rust 本机只读原型。先用两个目录中的同名合成计划和测试替身，验证稳定引用、权限拒绝、缺失目录、双客户端和重启。仅允许固定查询动作，不接受任意命令或客户端路径。接 HTTP 时只绑定回环并校验本机会话。
-2. 接真实 SP 的 research-status，测试前后业务数据不变，Windows 锁文件单列。再接队列与局部窗口。核对进程退出码、输出结构、超时和容量限制。真实 CLI 不可用时标清仅验证替身。
-3. 接与沙盘无关的汇总能力。将两步封成可复用的只读组合，验证换来源、撤权、旧响应迟到、依赖离线和恢复。优先证明使用路径，不先造插件宿主。
-4. 单独验证写操作。四项样例首次到 3/4，重试仍为 3/4，主动继续才到 4/4。写入口归属与未知回执未解决前，仅用隔离测试目录。
-5. 后续再考虑网页工作空间、个人库、手机中继和 AI 接入。DSH 查询先只读。笔记本是权威计算节点，Vultr 仅中继与备份。
+先核对[能力替代研究](capability-resolution.md)和当前代码。下面三个层次容易混淆。
 
-## 待用户决定
+- **库级已验证**。Rust 类型化解析器支持按优先级选择、固定实现和由组合提供契约。运行 `cargo test --locked --test resolution` 检查替代与恢复，运行 `cargo test --locked --test catalog` 检查显式发布与权限。
+- **HTTP 已接入**。进度摘要和计数通过本地计算契约发布，命名组合还使用配方目录。运行登记决定数据来源。启停来源、撤销旧租约和恢复发现已有测试。相同的来源名称不保证是同一实例。
+- **需继续验证的缺口**。不能从库测试推断 HTTP 已能在多个插件间自由替代。先查 contracts.rs 的 Api::new 和 workspace.rs 的运行绑定。若仍缺少端到端替代，优先用两个合成的只读计算实现验证同一契约，保持运行、输入数据和权限边界不变。不要把切换计算实现扩展成自动切换用户的数据目录。
 
-运行中改参数、哪些项目跨设备、WEX 管理范围、个人库部署和备份节奏。不要把推导出的方案当成既定需求。公开仓库只使用公开资料和合成样例，不上传私有配置、凭证或真实实验记录。
+建议用下表作为下一次增量的验收条件。若当前分支已覆盖，继续检查命名组合、发现和批次是否共享相同选择规则。
+
+| 场景 | 期望 |
+|---|---|
+| A 离线，B 已注册、兼容且获准 | 允许替代的新请求可解析到 B，组合无需改写 |
+| 固定 A，或 B 类型不符、未授权 | 禁止静默替代，发现与实际调用保持一致 |
+| A 在批准后卸载又重新注册 | 旧批准失效。新方案重新解析并确认 |
+| A 执行中失败或旧响应迟到 | 不自动重放给 B，不发布过期结果，不影响无关运行 |
+
+长期方向见[设计底稿](../WEX_Nexus-design-intent.md)。查 SP 历史接入依据时读[首轮研究](first-integration.md)。原生 Windows 锁行为仍需独立验收。跨设备范围、个人库部署、运行中改参和写入归属仍待决定，不据此扩展当前任务。

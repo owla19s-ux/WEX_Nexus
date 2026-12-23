@@ -1,8 +1,11 @@
 # WEX_Nexus
 
-Rust 本机只读服务和 WEX_1 网页工作空间可并排观察 WEX-SP、合成计划和独立计数来源。SP 另支持单计划队列和局部窗口。
+WEX_Nexus 是以能力契约为核心的 Rust 服务端。目标是让用户复用、组合和替换获准的能力，由服务端管理依赖与执行边界。
 
-- [接续工作与验收清单](docs/research/HANDOFF.md)
+**接手 AI 先读 [AGENTS.md](AGENTS.md)，再读[当前实现与下一步验收](docs/research/HANDOFF.md)。** 本页用于查运行配置、协议和兼容测试。
+
+当前本机只读服务和 WEX_1 网页工作空间可并排观察 WEX-SP、合成计划和独立计数来源。SP 另支持单计划队列和局部窗口。
+
 - [设计意图与第一轮验证 v0.3](docs/WEX_Nexus-design-intent.md)
 - [首轮研究：沙盘读接口、能力组合与实例生命周期](docs/research/first-integration.md)
 
