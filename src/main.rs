@@ -341,7 +341,7 @@ async fn invoke(server: Server, owner: bool, headers: HeaderMap, uri: Uri) -> Re
     };
     let contracts = server.runtime.contracts()?;
     let check_compute = || {
-        if name.is_none() && matches!(operation, Operation::Progress | Operation::ReadCounts) {
+        if matches!(operation, Operation::Progress | Operation::ReadCounts) {
             server.runtime.validate_contracts(&contracts)
         } else {
             Ok(())
@@ -393,9 +393,8 @@ async fn invoke(server: Server, owner: bool, headers: HeaderMap, uri: Uri) -> Re
         check_compute()?;
     }
     let result = entry
-        .execute(&dir, operation, index, |reading| match recipe {
-            Some(definition) => composition::apply(Some(definition), reading, false),
-            None => contracts.invoke(operation, &actions, reading),
+        .execute(&dir, operation, index, |reading| {
+            contracts.invoke(operation, &actions, reading, recipe)
         })
         .await;
     let identity_result = binding.verify().await;

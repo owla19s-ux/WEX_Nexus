@@ -123,6 +123,10 @@ class ReadOnly(unittest.TestCase):
                 items = self.query(client, "/capabilities/advanced", VIEWER)["contracts_by_run"]["run-01"]
                 calls = [item["request"] for item in items]
                 self.assertEqual(len(calls), 2)
+                catalog = self.query(client, "/capabilities/all", VIEWER)["contracts_by_run"]["run-01"]
+                items.extend(item for item in catalog if "composition" in item)
+                calls = [item["request"] for item in items]
+                self.assertGreater(len(calls), 2)
                 self.assertEqual(self.preflight(client, calls)["calls"], items)
                 results = []
                 for call in calls:
@@ -133,7 +137,7 @@ class ReadOnly(unittest.TestCase):
                 return calls, results
 
             calls, expected = snapshot()
-            receipt = self.preflight(client, calls, path="/plans/prepare")
+            receipt = self.preflight(client, calls[2:], path="/plans/prepare")
             base = "/plans/" + receipt["id"]
             review = self.query(client, base + "/review", APPROVER)
             client.request("POST", base + "/approve", headers={

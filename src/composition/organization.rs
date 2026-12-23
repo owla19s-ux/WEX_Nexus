@@ -117,7 +117,7 @@ fn report(ctx: &Context<'_>) -> Option<Output> {
 #[test]
 fn new_strategy_runs_without_a_dispatch_case() {
     use crate::{
-        composition::{apply, compile_with},
+        composition::{compile_with, compute, render},
         progress::Counts,
         source::{Reading, Scope},
     };
@@ -144,8 +144,7 @@ fn new_strategy_runs_without_a_dispatch_case() {
     assert!(registry.register(first).is_err());
     let catalog = compile_with(config, &registry).unwrap();
     let recipe = &catalog["pick"];
-    let result = apply(
-        Some(recipe),
+    let computed = compute(
         Reading {
             source: "test".into(),
             scope: Scope::Whole,
@@ -161,6 +160,7 @@ fn new_strategy_runs_without_a_dispatch_case() {
         false,
     )
     .unwrap();
+    let result = render(computed, Some(recipe)).unwrap();
     assert!(result["description"]
         .as_str()
         .unwrap()

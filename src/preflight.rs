@@ -128,6 +128,7 @@ async fn resolve(
     let mut leases = Vec::new();
     let policy = grants(server).await?;
     let scope = server.runtime.validate(workspace)?;
+    server.runtime.validate_contracts(contracts)?;
     for bound in previous {
         bound.validate(&scope)?;
     }
@@ -159,7 +160,6 @@ async fn resolve(
                 .ok_or(denied)?;
             recipe.contract(&run.id, &generation)
         } else {
-            server.runtime.validate_contracts(contracts)?;
             contracts
                 .discover(&run.id, &generation, &actions, true)
                 .into_iter()

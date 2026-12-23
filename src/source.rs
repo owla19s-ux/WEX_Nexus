@@ -318,7 +318,7 @@ async fn registration_controls_discovery_and_dispatch() {
     for op in actions.iter().copied() {
         let output = run
             .execute(&run.directory, op, None, |reading| {
-                api.invoke(op, &actions, reading)
+                api.invoke(op, &actions, reading, None)
             })
             .await
             .unwrap();
@@ -338,7 +338,7 @@ async fn registration_controls_discovery_and_dispatch() {
         assert!(!run.supports(op));
         assert_eq!(
             run.execute(&run.directory, op, None, |reading| api
-                .invoke(op, &actions, reading))
+                .invoke(op, &actions, reading, None))
                 .await
                 .err(),
             Some((StatusCode::NOT_FOUND, "unknown_run"))

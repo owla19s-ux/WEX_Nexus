@@ -37,7 +37,7 @@ python3 tests/readonly.py -v -k one_shot_batch
 
 - **库级已验证**。Rust 类型化解析器支持按优先级选择、固定实现和由组合提供契约。运行 `cargo test --locked --test resolution` 检查替代与恢复，运行 `cargo test --locked --test catalog` 检查显式发布与权限。
 - **HTTP 已接入**。进度摘要和计数通过本地计算契约发布，命名组合还使用配方目录。运行登记决定数据来源。启停来源、撤销旧租约和恢复发现已有测试。相同的来源名称不保证是同一实例。
-- **HTTP 计算替代**。[在线替代](../../README.md#进度计算实现的在线替代)覆盖两种内置的只读计算实现。用 `python3 tests/readonly.py -v -k compute_failover` 检查停用、恢复和过期审批。下一步检查命名组合如何复用同一选择规则，并验证在途读取换代。不要把切换计算实现扩展成自动切换用户的数据目录。
+- **HTTP 计算替代**。[在线替代](../../README.md#进度计算实现的在线替代)覆盖两种内置的只读计算实现。用 `python3 tests/readonly.py -v -k compute_failover` 检查停用、恢复和过期审批。命名组合复用摘要契约。用 `python3 tests/runtime.py -v -k compute_restart` 在 POSIX 替身上检查在途组合换代。不要把切换计算实现扩展成自动切换用户的数据目录。
 
 建议用下表作为下一次增量的验收条件。若当前分支已覆盖，继续检查命名组合、发现和批次是否共享相同选择规则。
 

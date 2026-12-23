@@ -78,7 +78,7 @@ impl Api {
                                 description.contract,
                                 Boundary::LocalPure,
                                 move |reading: Reading| {
-                                    composition::apply(None, reading, op == Operation::ReadCounts)
+                                    composition::compute(reading, op == Operation::ReadCounts)
                                         .map_err(|_| wex_nexus::capability::Error::Execution)
                                 },
                             )
@@ -112,7 +112,7 @@ impl Api {
         let mut catalog = Catalog::default();
         for (description, _) in ROUTES {
             catalog
-                .publish::<Reading, Value>(
+                .publish::<Reading, composition::Computed>(
                     description,
                     Selection::Priority(vec![PLUGIN.into(), BACKUP.into()]),
                 )
@@ -150,6 +150,7 @@ impl Api {
         op: Operation,
         actions: &[Operation],
         reading: Reading,
+        recipe: Option<&composition::Recipe>,
     ) -> Result<Value, Error> {
         let deny = (StatusCode::FORBIDDEN, "denied");
         let contract = ROUTES
@@ -161,30 +162,38 @@ impl Api {
         let permit = |s: &Selected| permitted(s, actions);
         let bound = self
             .catalog
-            .bind::<Reading, Value>(contract, &self.scope, &permit)
+            .bind::<Reading, composition::Computed>(contract, &self.scope, &permit)
             .map_err(|_| deny)?;
-        bound
+        let computed = bound
             .call(&self.scope, &permit, reading)
-            .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_counts"))
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_counts"))?;
+        composition::render(computed, recipe)
     }
 }
 
 // The fallback consumes the same authorized reading without using the recipe engine.
-fn direct(r: Reading, op: Operation) -> Result<Value, wex_nexus::capability::Error> {
+fn direct(
+    r: Reading,
+    op: Operation,
+) -> Result<composition::Computed, wex_nexus::capability::Error> {
     let mut value = json!({
         "source": r.source, "scope": r.scope,
         "read_at_ms": r.read_at_ms, "finished": r.finished
     });
-    if op == Operation::ReadCounts {
+    let summary = if op == Operation::ReadCounts {
         value["counts"] = json!(r.counts);
+        None
     } else {
         let summary = r
             .counts
             .summarize()
             .ok_or(wex_nexus::capability::Error::Execution)?;
-        value["summary"] = json!(summary);
-    }
-    Ok(value)
+        Some(summary)
+    };
+    Ok(composition::Computed {
+        metadata: value,
+        summary,
+    })
 }
 
 #[test]
@@ -193,10 +202,11 @@ fn compute_priority_preserves_operation_permissions() {
         let api = Api::new(primary).unwrap();
         for (description, op) in ROUTES {
             let bind = |actions: &[Operation]| {
-                api.catalog
-                    .bind::<Reading, Value>(description.contract, &api.scope, &|s| {
-                        permitted(s, actions)
-                    })
+                api.catalog.bind::<Reading, composition::Computed>(
+                    description.contract,
+                    &api.scope,
+                    &|s| permitted(s, actions),
+                )
             };
             assert!(bind(&[]).is_err());
             let binding = bind(&[op]).unwrap();

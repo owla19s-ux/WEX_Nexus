@@ -1,6 +1,6 @@
 //! Compile authorized read-only compositions before opening any source.
 mod organization;
-use crate::{source::Reading, Error, Operation};
+use crate::{progress::Summary, source::Reading, Error, Operation};
 use axum::http::StatusCode;
 use organization::{Context, Inputs, Output, Registry, Strategy};
 use serde::{Deserialize, Serialize};
@@ -361,15 +361,39 @@ impl Recipe {
 }
 
 // The authorized adapter has already executed the first step exactly once.
-pub fn apply(recipe: Option<&Recipe>, reading: Reading, raw: bool) -> Result<Value, Error> {
+pub struct Computed {
+    pub metadata: Value,
+    pub summary: Option<Summary>,
+}
+
+pub fn compute(reading: Reading, raw: bool) -> Result<Computed, Error> {
     let mut result = json!({"source":reading.source,"scope":reading.scope,"read_at_ms":reading.read_at_ms,"finished":reading.finished});
     if raw {
         result["counts"] = json!(reading.counts);
-        return Ok(result);
+        return Ok(Computed {
+            metadata: result,
+            summary: None,
+        });
     }
     // All validated non-raw pipelines have exactly one summary node.
     let invalid = (StatusCode::BAD_GATEWAY, "invalid_counts");
     let summary = reading.counts.summarize().ok_or(invalid)?;
+    Ok(Computed {
+        metadata: result,
+        summary: Some(summary),
+    })
+}
+
+pub fn render(computed: Computed, recipe: Option<&Recipe>) -> Result<Value, Error> {
+    let mut result = computed.metadata;
+    let invalid = (StatusCode::BAD_GATEWAY, "invalid_counts");
+    let Some(summary) = computed.summary else {
+        return if recipe.is_none() {
+            Ok(result)
+        } else {
+            Err(invalid)
+        };
+    };
     if let Some(recipe) = recipe {
         let context = Context {
             summary: &summary,

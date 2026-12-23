@@ -328,6 +328,42 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.query(discovery, path, api.OWNER)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_compute_restart_rejects_pending_request(self):
+        self.register()
+        config = self.root / "compute.json"
+        config.write_text("true")
+        folder = self.root / "a"
+        binary = self.root / "stub"
+        binary.write_text("""#!/bin/sh
+touch "$1/started"
+while [ ! -f "$1/release" ]; do sleep 0.02; done
+echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+""")
+        binary.chmod(0o700)
+        with api.service(self.root, binary, primary=config) as address:
+            discovery = self.client(address)
+            pending = self.client(address)
+            pending.timeout = 6
+            path = "/invoke/composition.overview/1/run-01"
+            pending.request("GET", path, headers={"Authorization": f"Bearer {api.OWNER}"})
+            deadline = time.monotonic() + 4
+            try:
+                while not (folder / "started").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                for enabled in [False, True]:
+                    config.write_text(json.dumps(enabled))
+                    while self.query(discovery, "/runtime/services", api.OWNER)["primary_enabled"] != enabled:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.04)
+            finally:
+                (folder / "release").touch()
+            response = pending.getresponse()
+            self.assertEqual(response.status, 409)
+            self.assertEqual(response.read(), b"stale_response")
+            self.query(discovery, path, api.OWNER)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_live_composition_reload(self):
         self.register()
         config = self.root / "recipes.json"
