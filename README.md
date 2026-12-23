@@ -145,6 +145,18 @@ X-Nexus-Generation: static
 
 输入 PopulationReading 由服务端从指定运行读取，客户端不传文件路径或数据正文。结果格式与 `/progress`、`/read-counts` 对应。版本不存在返回 404，撤权返回 403，所传代次不匹配返回 409。目录不授予执行权限，也不保证数据源当前在线。
 
+### 组合契约和批量预检
+
+`GET /capabilities/all` 在 `contracts_by_run` 同时列出已授权的基础、进阶和命名组合能力。组合使用 `composition.<id>` 名称和版本 1。例如 `GET /invoke/composition.overview/1/run-01` 与原有组合接口共用授权、执行和响应校验。调用时保留目录给出的代次和组合修订头。组合条目的 `permissions` 包含展开步骤所需的权限。
+
+将目录条目的 `request` 对象按计划顺序放进 `calls` 数组，使用本次会话的 Authorization 头向 `POST /plans/validate` 提交 application/json。下面是未启用动态授权时的单项示例。
+
+```json
+{"calls":[{"method":"GET","path":"/invoke/progress.summary/1/run-01","headers":{"X-Nexus-Generation":"static"}}]}
+```
+
+一次接受 1 到 32 项，正文最多 32 KiB。任何一项不可见或不可用返回 403，版本头不匹配返回 409，不返回部分结果。成功时 `calls` 为服务端重新生成的完整条目，保留顺序和重复项。`executed` 和 `authorization_granted` 均为 false。预检不读取业务数据、不启动外部程序、不保存方案，也不代表用户已批准或保证后续调用成功。实际调用仍逐项重新鉴权。
+
 同一会话可用 `GET /capabilities` 获取 runs 和 actions。runs 只列出本次授权的运行，actions 是获准动作的并集，actions_by_run 按运行列出获准动作。判断单项权限时使用 actions_by_run。providers 和 compositions_by_run 按可见运行列出来源类型和兼容组合。compositions 中的 signatures 按步骤声明输入、输出和所需权限。组合目录服务离线时，仍列出已授权的运行、操作和基础步骤，命名组合列表为空。已获运行访问权限的组合调用此时返回 503，目录恢复后重新发现即可。运行登记服务离线时，发现接口返回 503。发现过程不启动 SP，也不保证目录、程序或队列此刻在线。每次实际调用仍单独鉴权。
 
 服务端从可信目录 NEXUS_FIXTURES（默认 fixtures）读取 a/layout.json 与 b/layout.json。

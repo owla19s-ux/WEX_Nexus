@@ -3,6 +3,7 @@ use source::Run;
 mod composition;
 mod contracts;
 mod identity;
+mod preflight;
 mod progress;
 mod reload;
 mod sp;
@@ -236,23 +237,26 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
         }
         let rule = policy.as_ref().and_then(|rules| rules.get(&run.id));
         let generation = generation_token(rule);
-        let published = server.runtime.contracts.discover(
+        let mut published = server.runtime.contracts.discover(
             &run.id,
             &generation,
             &actions,
-            uri.path() == "/capabilities/advanced",
+            uri.path() != "/capabilities",
         );
-        if !published.is_empty() {
-            contracts_by_run.insert(&run.id, published);
-        }
-        generations.insert(&run.id, generation);
         let mut names = vec![];
         for (name, recipe) in workspace.recipes.as_deref().into_iter().flatten() {
             if recipe.allowed(&actions) {
+                if uri.path() == "/capabilities/all" {
+                    published.push(recipe.contract(&run.id, &generation));
+                }
                 names.push(name);
                 recipes.entry(name).or_insert_with(|| recipe.describe());
             }
         }
+        if !published.is_empty() {
+            contracts_by_run.insert(&run.id, published);
+        }
+        generations.insert(&run.id, generation);
         steps_by_run.insert(&run.id, composition::available_steps(&actions));
         providers.insert(&run.id, run.provider.name);
         recipes_by_run.insert(&run.id, names);
@@ -293,6 +297,9 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
     let (operation, index, reference) = match parts.as_slice() {
+        ["", "invoke", name, "1", r] if name.starts_with("composition.") => {
+            (Operation::Progress, None, *r)
+        }
         ["", "invoke", name, version, r] => (
             contracts::operation(name, version).ok_or(unknown)?,
             None,
@@ -312,6 +319,7 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     };
     let name = match parts.as_slice() {
         ["", "compositions", name, _] => Some(*name),
+        ["", "invoke", name, "1", _] => name.strip_prefix("composition."),
         _ => None,
     };
     let query = server.runtime.query(name)?;
@@ -468,6 +476,8 @@ async fn main() -> std::io::Result<()> {
         .route("/runtime/services", get(diagnostics))
         .route("/capabilities", get(capabilities))
         .route("/capabilities/advanced", get(capabilities))
+        .route("/capabilities/all", get(capabilities))
+        .route("/plans/validate", axum::routing::post(preflight::validate))
         .route("/invoke/{contract}/{version}/{run}", get(status))
         .route("/compositions/{name}/{run}", get(status))
         .route("/read-counts/{run}", get(status))

@@ -327,6 +327,20 @@ impl Recipe {
                 .iter()
                 .all(|s| actions.contains(&s.signature().permission))
     }
+    pub fn contract(&self, run: &str, generation: &str) -> Value {
+        let name = format!("composition.{}", self.id);
+        let permissions: std::collections::BTreeSet<_> = self
+            .steps
+            .iter()
+            .map(|step| step.signature().permission)
+            .collect();
+        json!({"description":{"contract":{"name":name,"version":1},"domain":"progress",
+            "title":self.label,"level":"standard","input":"PopulationReading","output":"CompositionResult"},
+            "permission":"progress","permissions":permissions,"effect":"read-only","composition":self.receipt(),
+            "request":{"method":"GET","path":format!("/invoke/{name}/1/{run}"),
+            "headers":{"X-Nexus-Generation":generation,"X-Nexus-Composition-Revision":self.revision}}})
+    }
+
     pub fn describe(&self) -> Value {
         let signatures: Vec<_> = self.steps.iter().map(|s| s.signature()).collect();
         let mut description = json!({"revision":self.revision,"label":self.label,"steps":self.steps,"signatures":signatures});

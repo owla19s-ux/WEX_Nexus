@@ -196,6 +196,70 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(discover("/capabilities/advanced")["run-01"][0]["permission"], "read-counts")
             self.query(client, path, VIEWER, 403)
 
+    def preflight(self, client, calls, expected=200, token=VIEWER):
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        client.request("POST", "/plans/validate", json.dumps({"calls": calls}), headers)
+        response = client.getresponse()
+        body = response.read()
+        self.assertEqual(response.status, expected, body)
+        if expected == 200:
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            return json.loads(body)
+        self.assertNotIn(b"calls", body)
+
+    def test_mixed_preflight_and_composition_dispatch(self):
+        access = self.root / "access.json"
+        rule = dict(generation=1, owner=True, viewer=["progress", "read-counts"])
+        access.write_text(json.dumps({"run-01": rule, "run-02": rule}))
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            def catalog(token):
+                return self.query(client, "/capabilities/all", token)["contracts_by_run"]
+            def entries(items):
+                return {i["description"]["contract"]["name"]: i for i in items}
+            visible = catalog(VIEWER)
+            self.assertEqual(list(visible), ["run-01"])
+            items = entries(visible["run-01"])
+            self.assertEqual(set(items), {"progress.summary", "progress.counts", "composition.overview"})
+            published = [items["progress.summary"], items["composition.overview"]]
+            calls = [item["request"] for item in published]
+            review = self.preflight(client, calls)
+            self.assertEqual(review, dict(calls=published, executed=False, authorization_granted=False))
+            request = calls[-1]
+            client.request("GET", request["path"], headers={**request["headers"],
+                           "Authorization": f"Bearer {VIEWER}"})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            result = json.loads(response.read())
+            self.assertEqual(result["composition"], published[-1]["composition"])
+            self.assertIn("description", result["status"])
+            owner = catalog(OWNER)
+            self.preflight(client, calls + [entries(owner["run-01"])["composition.brief"]["request"]], 403)
+            self.preflight(client, calls + [owner["run-02"][0]["request"]], 403)
+            stale = dict(request["headers"])
+            stale["X-Nexus-Composition-Revision"] = "old"
+            self.preflight(client, [dict(request, headers=stale)], 409)
+            rule.update(generation=2)
+            access.write_text(json.dumps({"run-01": rule}))
+            self.preflight(client, calls, 409)
+            access.write_text("{}")
+            self.preflight(client, calls, 403)
+
+    def test_preflight_never_runs_provider(self):
+        with service(self.root, runtime=self.root / "missing-runtime") as address:
+            client = self.client(address)
+            items = self.query(client, "/capabilities/all", VIEWER)["contracts_by_run"]["run-01"]
+            calls = [i["request"] for i in items]
+            self.assertEqual(self.preflight(client, calls)["calls"], items)
+            self.preflight(client, calls, 401, token="invalid")
+            self.preflight(client, [], 400)
+            self.preflight(client, calls[:1] * 33, 400)
+            self.preflight(client, [dict(calls[0], path="x" * 32768)], 413)
+            self.preflight(client, [dict(calls[0], method="POST")], 400)
+            self.preflight(client, [dict(calls[0], path="https://example.invalid/")], 400)
+            self.preflight(client, [dict(calls[0], headers={"Authorization": "ignored"})], 400)
+            self.preflight(client, [dict(calls[0], command="ignored")], 400)
+
     def test_steps_follow_permissions(self):
         access = self.root / "access.json"
         rule = dict(generation=1, viewer=["progress", "read-counts"], owner=True)
