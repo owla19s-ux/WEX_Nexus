@@ -1,13 +1,19 @@
-//! Compare proposed calls to the caller's live catalog. No request is dispatched.
-use crate::{authenticate, generation_token, grants, permitted, workspace, Reply, Server};
+//! Catalog validation and optional one-shot approval for read-only plans.
+use crate::{authenticate, generation_token, grants, permitted, workspace, Error, Reply, Server};
 use axum::{
     body::to_bytes,
-    extract::{Request, State},
-    http::{header, StatusCode},
+    extract::{Path, Request, State},
+    http::{header, HeaderMap, StatusCode, Uri},
     Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,8 +43,41 @@ struct Pins {
     revision: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Caller {
+    Owner,
+    Viewer,
+    Planner,
+}
+
+impl Caller {
+    pub fn owner(self) -> bool {
+        self == Self::Owner
+    }
+}
+
+pub fn caller(server: &Server, headers: &HeaderMap, uri: &Uri) -> Result<Caller, Error> {
+    let token = crate::bearer(headers, uri)?;
+    if server.plans.as_ref().and_then(|p| p.planner.as_deref()) == Some(token) {
+        return Ok(Caller::Planner);
+    }
+    Ok(if authenticate(server, headers, uri)? {
+        Caller::Owner
+    } else {
+        Caller::Viewer
+    })
+}
+
 pub async fn validate(State(server): State<Server>, req: Request) -> Reply<serde_json::Value> {
-    let owner = authenticate(&server, req.headers(), req.uri())?;
+    let caller = caller(&server, req.headers(), req.uri())?;
+    let plan = check(&server, caller, req).await?;
+    Ok(response(
+        json!({"calls":plan.calls,"executed":false,"authorization_granted":false}),
+    ))
+}
+
+async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked, Error> {
     let invalid = (StatusCode::BAD_REQUEST, "invalid_plan");
     if req
         .headers()
@@ -57,11 +96,34 @@ pub async fn validate(State(server): State<Server>, req: Request) -> Reply<serde
         return Err(invalid);
     }
     let workspace = server.runtime.acquire()?;
-    let policy = grants(&server).await?;
-    let scope = server.runtime.validate(&workspace)?;
+    let (review, leases) = resolve(server, caller.owner(), &proposal, &workspace, &[]).await?;
+
+    Ok(Checked {
+        caller,
+        proposal,
+        calls: review,
+        workspace,
+        leases,
+    })
+}
+
+async fn resolve(
+    server: &Server,
+    owner: bool,
+    proposal: &Proposal,
+    workspace: &workspace::Discovery,
+    previous: &[workspace::BoundRun],
+) -> Result<(Vec<Value>, Vec<workspace::BoundRun>), Error> {
+    let mut leases = Vec::new();
+    let policy = grants(server).await?;
+    let scope = server.runtime.validate(workspace)?;
+    for bound in previous {
+        bound.validate(&scope)?;
+    }
+    let invalid = (StatusCode::BAD_REQUEST, "invalid_plan");
     let denied = (StatusCode::FORBIDDEN, "unavailable_call");
     let mut review = vec![];
-    for call in proposal.calls {
+    for call in &proposal.calls {
         let parts: Vec<_> = call.path.split('/').collect();
         let ["", "invoke", name, version, reference] = parts.as_slice() else {
             return Err(invalid);
@@ -97,10 +159,225 @@ pub async fn validate(State(server): State<Server>, req: Request) -> Reply<serde
         if published["request"]["headers"] != json!(call.headers) {
             return Err((StatusCode::CONFLICT, "stale_response"));
         }
+        leases.push(bound);
         review.push(published);
     }
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"calls":review,"executed":false,"authorization_granted":false})),
+    Ok((review, leases))
+}
+
+const MISSING: Error = (StatusCode::NOT_FOUND, "unknown_plan");
+const BUSY: Error = (StatusCode::TOO_MANY_REQUESTS, "plans_busy");
+const STALE: Error = (StatusCode::CONFLICT, "stale_response");
+
+fn response(value: Value) -> ([(header::HeaderName, &'static str); 1], Json<Value>) {
+    ([(header::CACHE_CONTROL, "no-store")], Json(value))
+}
+
+struct Checked {
+    caller: Caller,
+    proposal: Proposal,
+    calls: Vec<Value>,
+    workspace: workspace::Discovery,
+    leases: Vec<workspace::BoundRun>,
+}
+
+impl Checked {
+    async fn current(&self, server: &Server) -> Result<(), Error> {
+        let (calls, _) = resolve(
+            server,
+            self.caller.owner(),
+            &self.proposal,
+            &self.workspace,
+            &self.leases,
+        )
+        .await?;
+        if calls != self.calls {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+}
+
+struct Pending {
+    plan: Checked,
+    expires: Instant,
+    confirmation: String,
+    approved: bool,
+}
+pub struct Plans {
+    pub token: String,
+    pub planner: Option<String>,
+    pending: Mutex<HashMap<String, Pending>>,
+    running: Semaphore,
+}
+impl Plans {
+    pub fn new(token: String, planner: Option<String>) -> Self {
+        Self {
+            token,
+            planner,
+            pending: Mutex::default(),
+            running: Semaphore::new(2),
+        }
+    }
+    fn live(&self) -> Result<MutexGuard<'_, HashMap<String, Pending>>, Error> {
+        let mut entries = self.pending.lock().map_err(|_| BUSY)?;
+        let now = Instant::now();
+        entries.retain(|_, p| p.expires > now);
+        Ok(entries)
+    }
+    fn reviewer(&self, req: &Request) -> Result<(), Error> {
+        if crate::bearer(req.headers(), req.uri())? != self.token {
+            return Err((StatusCode::UNAUTHORIZED, "invalid_session"));
+        }
+        Ok(())
+    }
+}
+
+fn random_id() -> Result<String, Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "entropy_unavailable"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value> {
+    let plans = server.plans.as_ref().ok_or(MISSING)?;
+    let caller = caller(&server, req.headers(), req.uri())?;
+    let plan = check(&server, caller, req).await?;
+    let id = random_id()?;
+    let mut entries = plans.live()?;
+    if entries.contains_key(&id)
+        || entries.values().filter(|p| p.plan.caller == caller).count() >= 16
+    {
+        return Err(BUSY);
+    }
+    entries.insert(
+        id.clone(),
+        Pending {
+            plan,
+            expires: Instant::now() + Duration::from_secs(300),
+            confirmation: random_id()?,
+            approved: false,
+        },
+    );
+    Ok(response(
+        json!({"id":id,"expires_in_seconds":300,"approved":false}),
     ))
+}
+
+pub async fn inspect(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Reply<Value> {
+    let plans = server.plans.as_ref().ok_or(MISSING)?;
+    plans.reviewer(&req)?;
+    let entries = plans.live()?;
+    let pending = entries.get(&id).ok_or(MISSING)?;
+    Ok(response(
+        json!({"id":id,"caller":pending.plan.caller,"calls":pending.plan.calls,"confirmation":pending.confirmation,"approved":pending.approved}),
+    ))
+}
+
+async fn empty(req: Request) -> Result<(), Error> {
+    to_bytes(req.into_body(), 0)
+        .await
+        .map_err(|_| (StatusCode::BAD_REQUEST, "unexpected_body"))?;
+    Ok(())
+}
+
+pub async fn approve(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Reply<Value> {
+    let plans = server.plans.as_ref().ok_or(MISSING)?;
+    plans.reviewer(&req)?;
+    let confirmations = req.headers().get_all("x-nexus-confirmation");
+    let mut values = confirmations.iter();
+    let invalid = (StatusCode::FORBIDDEN, "invalid_confirmation");
+    let confirmation = values.next().ok_or(invalid)?.clone();
+    if values.next().is_some() {
+        return Err(invalid);
+    }
+    empty(req).await?;
+    let mut entries = plans.live()?;
+    let pending = entries.get_mut(&id).ok_or(MISSING)?;
+    if confirmation != pending.confirmation {
+        return Err(invalid);
+    }
+    pending.approved = true;
+    Ok(response(json!({"approved":true})))
+}
+
+pub async fn reject(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Reply<Value> {
+    let plans = server.plans.as_ref().ok_or(MISSING)?;
+    plans.reviewer(&req)?;
+    empty(req).await?;
+    plans.live()?.remove(&id).ok_or(MISSING)?;
+    Ok(response(json!({"rejected":true})))
+}
+
+pub async fn execute(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Reply<Value> {
+    let plans = server.plans.as_ref().ok_or(MISSING)?;
+    let caller = caller(&server, req.headers(), req.uri())?;
+    empty(req).await?;
+    let _permit = plans.running.try_acquire().map_err(|_| BUSY)?;
+    // Consume under the lock before any I/O, including failed or cancelled attempts.
+    let pending = {
+        let mut entries = plans.live()?;
+        let p = entries
+            .get(&id)
+            .filter(|p| p.plan.caller == caller)
+            .ok_or(MISSING)?;
+        if !p.approved {
+            return Err((StatusCode::FORBIDDEN, "approval_required"));
+        }
+        entries.remove(&id).ok_or(MISSING)?
+    };
+    let plan = pending.plan;
+    let limit = pending
+        .expires
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(30));
+    tokio::time::timeout(limit, async {
+        plan.current(&server).await?;
+        let mut results = Vec::new();
+        for call in &plan.proposal.calls {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-nexus-generation",
+                call.headers.generation.parse().map_err(|_| STALE)?,
+            );
+            if let Some(revision) = &call.headers.revision {
+                headers.insert(
+                    "x-nexus-composition-revision",
+                    revision.parse().map_err(|_| STALE)?,
+                );
+            }
+            let (_, Json(result)) = crate::invoke(
+                server.clone(),
+                caller.owner(),
+                headers,
+                call.path.parse().map_err(|_| STALE)?,
+            )
+            .await?;
+            results.push(result);
+        }
+        plan.current(&server).await?;
+        if Instant::now() >= pending.expires {
+            return Err(STALE);
+        }
+        Ok(response(json!({"results":results})))
+    })
+    .await
+    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "plan_timeout"))?
 }

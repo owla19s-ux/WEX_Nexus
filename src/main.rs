@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 
 #[derive(Clone)]
 struct Server {
+    plans: Option<std::sync::Arc<preflight::Plans>>,
     reload: Option<reload::Monitor>,
     provider_reload: Option<reload::Monitor>,
     runtime: std::sync::Arc<workspace::Runtime>,
@@ -178,6 +179,14 @@ async fn grant(
 }
 
 fn authenticate(server: &Server, headers: &HeaderMap, uri: &Uri) -> Result<bool, Error> {
+    let token = bearer(headers, uri)?;
+    if token != server.owner && token != server.viewer {
+        return Err((StatusCode::UNAUTHORIZED, "invalid_session"));
+    }
+    Ok(token == server.owner)
+}
+
+fn bearer<'a>(headers: &'a HeaderMap, uri: &Uri) -> Result<&'a str, Error> {
     let unauthorized = (StatusCode::UNAUTHORIZED, "invalid_session");
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
     let token = auth
@@ -185,13 +194,13 @@ fn authenticate(server: &Server, headers: &HeaderMap, uri: &Uri) -> Result<bool,
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(unauthorized)?;
-    if auth.next().is_some() || (token != server.owner && token != server.viewer) {
+    if auth.next().is_some() {
         return Err(unauthorized);
     }
     if uri.query().is_some() {
         return Err((StatusCode::BAD_REQUEST, "unexpected_query"));
     }
-    Ok(token == server.owner)
+    Ok(token)
 }
 
 type Reply<T> = Result<([(header::HeaderName, &'static str); 1], Json<T>), Error>;
@@ -216,7 +225,7 @@ fn generation_token(grant: Option<&Grant>) -> String {
 }
 
 async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
-    let owner = authenticate(&server, &headers, &uri)?;
+    let owner = preflight::caller(&server, &headers, &uri)?.owner();
     let workspace = server.runtime.acquire()?;
     let policy = grants(&server).await?;
     let current = server.runtime.validate(&workspace)?;
@@ -293,6 +302,10 @@ fn check_version(
 
 async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Observation> {
     let owner = authenticate(&server, &headers, &uri)?;
+    invoke(server, owner, headers, uri).await
+}
+
+async fn invoke(server: Server, owner: bool, headers: HeaderMap, uri: Uri) -> Reply<Observation> {
     // Static registry. No request text is joined onto a filesystem path.
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
@@ -462,7 +475,15 @@ async fn main() -> std::io::Result<()> {
         .map(|path| reload::providers(path.into(), runtime.clone()))
         .transpose()?
         .unzip();
+    let planner = env::var_os("NEXUS_PLANNER").map(|_| session("NEXUS_PLANNER"));
+    assert!(
+        planner.is_none() || env::var_os("NEXUS_APPROVER").is_some(),
+        "planner requires approver"
+    );
     let server = Server {
+        plans: env::var_os("NEXUS_APPROVER").map(|_| {
+            std::sync::Arc::new(preflight::Plans::new(session("NEXUS_APPROVER"), planner))
+        }),
         provider_reload,
         reload: watcher.as_ref().map(|_| receive),
         runtime: runtime.clone(),
@@ -472,7 +493,30 @@ async fn main() -> std::io::Result<()> {
         viewer: session("NEXUS_VIEWER"),
     };
     assert!(server.owner != server.viewer, "sessions must differ");
+    if let Some(plans) = &server.plans {
+        if let Some(token) = &plans.planner {
+            assert!(
+                token != &server.owner && token != &server.viewer && token != &plans.token,
+                "sessions must differ"
+            );
+        }
+        assert!(
+            plans.token != server.owner && plans.token != server.viewer,
+            "sessions must differ"
+        );
+    }
     let app = Router::new()
+        .route("/plans/prepare", axum::routing::post(preflight::prepare))
+        .route("/plans/{id}/review", get(preflight::inspect))
+        .route(
+            "/plans/{id}/approve",
+            axum::routing::post(preflight::approve),
+        )
+        .route("/plans/{id}/reject", axum::routing::post(preflight::reject))
+        .route(
+            "/plans/{id}/execute",
+            axum::routing::post(preflight::execute),
+        )
         .route("/runtime/services", get(diagnostics))
         .route("/capabilities", get(capabilities))
         .route("/capabilities/advanced", get(capabilities))

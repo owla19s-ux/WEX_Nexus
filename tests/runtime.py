@@ -29,6 +29,7 @@ class Runtime(unittest.TestCase):
     setUp = api.ReadOnly.setUp
     client = api.ReadOnly.client
     query = api.ReadOnly.query
+    preflight = api.ReadOnly.preflight
 
     def register(self):
         for name, source in [("a", "alpha"), ("b", "beta")]:
@@ -374,6 +375,50 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             response = progress.getresponse()
             self.assertEqual(response.status, 200, response.read())
             self.query(discovery, path, api.OWNER, 404)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_revoke_earlier_batch_item(self):
+        self.register()
+        binary = self.root / "stub"
+        binary.write_text("""#!/bin/sh
+touch "$1/started"
+while [ ! -f "$1/release" ]; do sleep 0.02; done
+echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+""")
+        binary.chmod(0o700)
+        (self.root / "a/release").touch()
+        access = self.root / "access.json"
+        grant = dict(owner=True, viewer=False, generation=1)
+        access.write_text(json.dumps({"run-01": grant, "run-02": grant}))
+        with api.service(self.root, binary, access, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", api.OWNER)["contracts_by_run"]
+            calls = [next(i["request"] for i in catalog[run]
+                          if i["description"]["contract"]["name"] == "progress.summary")
+                     for run in ("run-01", "run-02")]
+            receipt = self.preflight(client, calls, token=api.OWNER, path="/plans/prepare")
+            base = "/plans/" + receipt["id"]
+            review = self.query(client, base + "/review", api.APPROVER)
+            client.request("POST", base + "/approve", headers={
+                "Authorization": f"Bearer {api.APPROVER}", "X-Nexus-Confirmation": review["confirmation"]})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            self.assertFalse((self.root / "a/started").exists())
+            pending = self.client(address)
+            pending.request("POST", base + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+            deadline = time.monotonic() + 2
+            try:
+                while not (self.root / "b/started").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertTrue((self.root / "a/started").exists())
+                self.query(client, base + "/execute", api.OWNER, 404, "POST")
+                access.write_text(json.dumps({"run-02": grant}))
+            finally:
+                (self.root / "b/release").touch()
+            response = pending.getresponse()
+            self.assertEqual(response.status, 403)
+            self.assertEqual(response.read(), b"unavailable_call")
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_late_response(self):

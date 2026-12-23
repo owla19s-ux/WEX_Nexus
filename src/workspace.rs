@@ -357,6 +357,7 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
     }
     let runs = crate::source::load("fixtures".into(), None, None).unwrap();
     let server = Server {
+        plans: None,
         reload: None,
         provider_reload: None,
         runtime: Arc::new(Runtime::new(runs, catalog()).unwrap()),
@@ -487,6 +488,7 @@ async fn provider_restart_isolated_by_service_instance() {
         crate::source::load("fixtures".into(), None, Some("fixtures/runs.json".into())).unwrap();
     let runtime = Arc::new(Runtime::new(runs, Catalog::new()).unwrap());
     let server = Server {
+        plans: None,
         reload: None,
         provider_reload: None,
         runtime: runtime.clone(),

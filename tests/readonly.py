@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+PLANNER = secrets.token_hex(24)
+APPROVER = secrets.token_hex(24)
 OWNER, VIEWER = secrets.token_hex(24), secrets.token_hex(24)
 A, B = "/research-status/run-01", "/research-status/run-02"
 BINARY = Path("target/debug/wex-nexus" + (".exe" if os.name == "nt" else ""))
@@ -21,7 +23,7 @@ def directory_id(path):
 
 
 @contextmanager
-def service(root, runtime=None, access=None, compositions=None, runs=None, reload=False, providers=None):
+def service(root, runtime=None, access=None, compositions=None, runs=None, reload=False, providers=None, approval=False):
     env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(root))
     env.pop("NEXUS_SP_BIN", None)
     env.pop("NEXUS_ACCESS", None)
@@ -29,6 +31,11 @@ def service(root, runtime=None, access=None, compositions=None, runs=None, reloa
     env.pop("NEXUS_RUNS", None)
     env.pop("NEXUS_RELOAD_COMPOSITIONS", None)
     env.pop("NEXUS_ENABLED_PROVIDERS", None)
+    env.pop("NEXUS_APPROVER", None)
+    env.pop("NEXUS_PLANNER", None)
+    if approval:
+        env["NEXUS_PLANNER"] = PLANNER
+        env["NEXUS_APPROVER"] = APPROVER
     if providers:
         env["NEXUS_ENABLED_PROVIDERS"] = str(providers)
     if reload:
@@ -196,9 +203,9 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(discover("/capabilities/advanced")["run-01"][0]["permission"], "read-counts")
             self.query(client, path, VIEWER, 403)
 
-    def preflight(self, client, calls, expected=200, token=VIEWER):
+    def preflight(self, client, calls, expected=200, token=VIEWER, path="/plans/validate"):
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
-        client.request("POST", "/plans/validate", json.dumps({"calls": calls}), headers)
+        client.request("POST", path, json.dumps({"calls": calls}), headers)
         response = client.getresponse()
         body = response.read()
         self.assertEqual(response.status, expected, body)
@@ -206,6 +213,96 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(response.getheader("Cache-Control"), "no-store")
             return json.loads(body)
         self.assertNotIn(b"calls", body)
+
+    def test_planner_requires_approval_and_live_provider(self):
+        config = self.root / "providers.json"
+        config.write_text('["fixture"]')
+        with service(self.root, providers=config, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]
+            self.assertEqual(list(catalog), ["run-01"])
+            calls = [catalog["run-01"][0]["request"]]
+            self.preflight(client, calls, token=PLANNER)
+            for path in (A, "/progress/run-01", calls[0]["path"], "/runtime/services"):
+                self.query(client, path, PLANNER, 401)
+            self.preflight(client, [{**calls[0], "path": calls[0]["path"].replace("run-01", "run-02")}],
+                           403, PLANNER, "/plans/prepare")
+
+            def approved():
+                receipt = self.preflight(client, calls, token=PLANNER, path="/plans/prepare")
+                base = "/plans/" + receipt["id"]
+                review = self.query(client, base + "/review", APPROVER)
+                self.assertEqual(review["caller"], "planner")
+                self.query(client, base + "/approve", PLANNER, 401, "POST")
+                client.request("POST", base + "/approve", headers={
+                    "Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": review["confirmation"]})
+                response = client.getresponse()
+                self.assertEqual(response.status, 200, response.read())
+                return base + "/execute"
+
+            execute = approved()
+            self.query(client, execute, VIEWER, 404, "POST")
+            for enabled in [[], ["fixture"]]:
+                config.write_text(json.dumps(enabled))
+                deadline = time.monotonic() + 4
+                while bool(self.query(client, "/capabilities", PLANNER)["runs"]) != bool(enabled):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.04)
+            self.query(client, execute, PLANNER, 409, "POST")
+            self.assertEqual(len(self.query(client, approved(), PLANNER, 200, "POST")["results"]), 1)
+
+    def test_one_shot_batch(self):
+        access = self.root / "access.json"
+        def generation(number):
+            access.write_text(json.dumps({"run-01": dict(generation=number, owner=True, viewer=True)}))
+        generation(1)
+        with service(self.root) as address:
+            self.preflight(self.client(address), [], 404, path="/plans/prepare")
+        with service(self.root, access=access, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", VIEWER)["contracts_by_run"]["run-01"]
+            items = {i["description"]["contract"]["name"]: i for i in catalog}
+            published = [items[name] for name in ("progress.summary", "composition.overview", "progress.summary")]
+            calls = [item["request"] for item in published]
+            def prepare():
+                receipt = self.preflight(client, calls, path="/plans/prepare")
+                self.assertNotIn("confirmation", receipt)
+                base = "/plans/" + receipt["id"]
+                review = self.query(client, base + "/review", APPROVER)
+                self.assertEqual(review["calls"], published)
+                self.assertEqual(review["caller"], "viewer")
+                return base, review["confirmation"]
+
+            def approve(base, confirmation, expected=200):
+                client.request("POST", base + "/approve", headers={
+                    "Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": confirmation})
+                response = client.getresponse()
+                self.assertEqual(response.status, expected, response.read())
+
+            base, confirmation = prepare()
+            other, second = prepare()
+            execute = base + "/execute"
+            self.query(client, base + "/review", VIEWER, 401)
+            self.query(client, base + "/approve", OWNER, 401, "POST")
+            self.query(client, execute, VIEWER, 403, "POST")
+            approve(base, second, 403)
+            approve(other, second)
+            self.query(client, other + "/reject", APPROVER, 200, "POST")
+            self.query(client, other + "/execute", VIEWER, 404, "POST")
+            approve(base, confirmation)
+            self.query(client, execute, APPROVER, 401, "POST")
+            self.query(client, execute, OWNER, 404, "POST")
+            self.preflight(client, calls[::-1], 400, path=execute)
+            results = self.query(client, execute, VIEWER, 200, "POST")["results"]
+            self.assertEqual([r.get("composition") for r in results], [None, published[1]["composition"], None])
+            self.query(client, execute, VIEWER, 404, "POST")
+
+            base, confirmation = prepare()
+            approve(base, confirmation)
+            generation(2)
+            body = self.query(client, base + "/execute", VIEWER, 409, "POST")
+            self.assertNotIn(b"results", body)
+            self.query(client, base + "/execute", VIEWER, 404, "POST")
 
     def test_mixed_preflight_and_composition_dispatch(self):
         access = self.root / "access.json"
