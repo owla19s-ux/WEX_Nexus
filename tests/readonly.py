@@ -364,6 +364,18 @@ class ReadOnly(unittest.TestCase):
                 response = client.getresponse()
                 self.assertEqual(response.status, expected, response.read())
 
+            # Before the first successful read no directory handle has been pinned.
+            copy = shutil.copytree(self.root / "a", self.root / "copy")
+            for change in ({"directory": str(copy.resolve())}, {"viewer": ["progress", "read-counts"]}):
+                base, confirmation = prepare()
+                approve(base, confirmation)
+                rule = dict(generation=1, owner=True, viewer=True)
+                rule.update(change)
+                access.write_text(json.dumps({"run-01": rule}))
+                self.query(client, base + "/execute", VIEWER, 409, "POST")
+                self.query(client, base + "/execute", VIEWER, 404, "POST")
+                generation(1)
+
             base, confirmation = prepare()
             other, second = prepare()
             execute = base + "/execute"
@@ -378,6 +390,11 @@ class ReadOnly(unittest.TestCase):
             self.query(client, execute, APPROVER, 401, "POST")
             self.query(client, execute, OWNER, 404, "POST")
             self.preflight(client, calls[::-1], 400, path=execute)
+            # Unrelated runs do not participate in this approval.
+            access.write_text(json.dumps({
+                "run-01": dict(generation=1, owner=True, viewer=True),
+                "run-02": dict(generation=2, owner=True, viewer=False),
+            }))
             results = self.query(client, execute, VIEWER, 200, "POST")["results"]
             self.assertEqual([r.get("composition") for r in results], [None, published[1]["composition"], None])
             self.query(client, execute, VIEWER, 404, "POST")

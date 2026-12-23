@@ -124,25 +124,51 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
     })
 }
 
+// Kept server-side only. Public request pins cannot identify an unversioned
+// policy edit or distinguish two instances registered under the same name.
+pub struct ApprovedCall {
+    bound: workspace::BoundRun,
+    grant: Option<crate::Grant>,
+    contracts: std::sync::Arc<crate::contracts::Api>,
+}
+
+impl ApprovedCall {
+    pub fn validate_dispatch(
+        &self,
+        scope: &wex_nexus::runtime::Scope,
+        contracts: &std::sync::Arc<crate::contracts::Api>,
+        run: &str,
+        grant: &Option<crate::Grant>,
+    ) -> Result<(), Error> {
+        if self.bound.run.id != run
+            || &self.grant != grant
+            || !std::sync::Arc::ptr_eq(&self.contracts, contracts)
+        {
+            return Err(STALE);
+        }
+        self.bound.validate(scope)
+    }
+}
+
 async fn resolve(
     server: &Server,
     owner: bool,
     proposal: &Proposal,
     workspace: &workspace::PlanSnapshot,
-    previous: &[workspace::BoundRun],
+    previous: &[ApprovedCall],
     contracts: &std::sync::Arc<crate::contracts::Api>,
-) -> Result<(Vec<Value>, Vec<workspace::BoundRun>), Error> {
+) -> Result<(Vec<Value>, Vec<ApprovedCall>), Error> {
     let mut leases = Vec::new();
     let policy = grants(server).await?;
     let scope = server.runtime.validate_registry(workspace)?;
     server.runtime.validate_contracts(contracts)?;
-    for bound in previous {
-        bound.validate(&scope)?;
+    for approved in previous {
+        approved.bound.validate(&scope)?;
     }
     let invalid = (StatusCode::BAD_REQUEST, "invalid_plan");
     let denied = (StatusCode::FORBIDDEN, "unavailable_call");
     let mut review = vec![];
-    for call in &proposal.calls {
+    for (index, call) in proposal.calls.iter().enumerate() {
         let parts: Vec<_> = call.path.split('/').collect();
         let ["", "invoke", name, version, reference] = parts.as_slice() else {
             return Err(invalid);
@@ -157,7 +183,8 @@ async fn resolve(
             .ok_or(denied)?;
         let bound = workspace::BoundRun::acquire(&scope, run).ok_or(denied)?;
         let actions = permitted(&bound.run, owner, policy.as_ref());
-        let generation = generation_token(policy.as_ref().and_then(|p| p.get(&run.id)));
+        let grant = policy.as_ref().and_then(|p| p.get(&run.id));
+        let generation = generation_token(grant);
         let published = if let Some(id) = name.strip_prefix("composition.") {
             let recipe = workspace
                 .recipes
@@ -176,7 +203,17 @@ async fn resolve(
         if published["request"]["headers"] != json!(call.headers) {
             return Err((StatusCode::CONFLICT, "stale_response"));
         }
-        leases.push(bound);
+        if let Some(old) = previous.get(index) {
+            if old.grant.as_ref() != grant {
+                return Err(STALE);
+            }
+        } else {
+            leases.push(ApprovedCall {
+                bound,
+                grant: grant.cloned(),
+                contracts: contracts.clone(),
+            });
+        }
         review.push(published);
     }
     Ok((review, leases))
@@ -196,7 +233,7 @@ struct Checked {
     proposal: Proposal,
     calls: Vec<Value>,
     workspace: workspace::PlanSnapshot,
-    leases: Vec<workspace::BoundRun>,
+    leases: Vec<ApprovedCall>,
 }
 
 impl Checked {
@@ -210,7 +247,7 @@ impl Checked {
             &self.contracts,
         )
         .await?;
-        if calls != self.calls {
+        if self.leases.len() != self.proposal.calls.len() || calls != self.calls {
             return Err(STALE);
         }
         Ok(())
@@ -370,7 +407,7 @@ pub async fn execute(
     tokio::time::timeout(limit, async {
         plan.current(&server).await?;
         let mut results = Vec::new();
-        for call in &plan.proposal.calls {
+        for (call, approved) in plan.proposal.calls.iter().zip(&plan.leases) {
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-nexus-generation",
@@ -387,6 +424,7 @@ pub async fn execute(
                 caller.owner(),
                 headers,
                 call.path.parse().map_err(|_| STALE)?,
+                Some(approved),
             )
             .await?;
             // A different run or provider may have changed during this read.

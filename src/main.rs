@@ -58,7 +58,7 @@ struct Observation {
 
 type Error = (StatusCode, &'static str);
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Grant {
     #[serde(default, deserialize_with = "explicit_id")]
@@ -79,7 +79,7 @@ enum Operation {
     ReadCounts,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(untagged)]
 enum Permissions {
     All(bool),
@@ -306,10 +306,16 @@ fn check_version(
 
 async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Observation> {
     let owner = authenticate(&server, &headers, &uri)?;
-    invoke(server, owner, headers, uri).await
+    invoke(server, owner, headers, uri, None).await
 }
 
-async fn invoke(server: Server, owner: bool, headers: HeaderMap, uri: Uri) -> Reply<Observation> {
+async fn invoke(
+    server: Server,
+    owner: bool,
+    headers: HeaderMap,
+    uri: Uri,
+    approved: Option<&preflight::ApprovedCall>,
+) -> Reply<Observation> {
     // Static registry. No request text is joined onto a filesystem path.
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
@@ -375,6 +381,10 @@ async fn invoke(server: Server, owner: bool, headers: HeaderMap, uri: Uri) -> Re
         "x-nexus-composition-revision",
         recipe.map(|r| r.revision.as_str()),
     )?;
+    if let Some(pin) = approved {
+        let current = server.runtime.validate_query(&query)?;
+        pin.validate_dispatch(&current, &contracts, run, &initial)?;
+    }
     let dir = match initial.as_ref().and_then(|g| g.directory.as_ref()) {
         Some(path) if path.is_absolute() => path.clone(),
         Some(_) => return Err((StatusCode::SERVICE_UNAVAILABLE, "access_unavailable")),

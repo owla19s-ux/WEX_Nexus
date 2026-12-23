@@ -414,6 +414,14 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_revoke_earlier_batch_item(self):
+        self.check_changed_batch(None, 403, b"unavailable_call")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_retarget_earlier_batch_item(self):
+        self.check_changed_batch(dict(generation=1, owner=True, viewer=False,
+                                      directory=str((self.root / "b").resolve())), 409, b"stale_response")
+
+    def check_changed_batch(self, replacement, expected, error):
         self.register()
         binary = self.root / "stub"
         binary.write_text("""#!/bin/sh
@@ -449,12 +457,15 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
                     time.sleep(0.01)
                 self.assertTrue((self.root / "a/started").exists())
                 self.query(client, base + "/execute", api.OWNER, 404, "POST")
-                access.write_text(json.dumps({"run-02": grant}))
+                rules = {"run-02": grant}
+                if replacement:
+                    rules["run-01"] = replacement
+                access.write_text(json.dumps(rules))
             finally:
                 (self.root / "b/release").touch()
             response = pending.getresponse()
-            self.assertEqual(response.status, 403)
-            self.assertEqual(response.read(), b"unavailable_call")
+            self.assertEqual(response.status, expected)
+            self.assertEqual(response.read(), error)
             self.assertEqual((self.root / "b/started").read_text().splitlines(), ["invoked"])
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
