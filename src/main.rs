@@ -228,7 +228,8 @@ fn generation_token(grant: Option<&Grant>) -> String {
 }
 
 async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
-    let owner = preflight::caller(&server, &headers, &uri)?.owner();
+    let caller = preflight::caller(&server, &headers, &uri)?;
+    let owner = caller.owner();
     let workspace = server.runtime.acquire()?;
     let policy = grants(&server).await?;
     let current = server.runtime.validate(&workspace)?;
@@ -250,12 +251,9 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
         }
         let rule = policy.as_ref().and_then(|rules| rules.get(&run.id));
         let generation = generation_token(rule);
-        let mut published = contracts.discover(
-            &run.id,
-            &generation,
-            &actions,
-            uri.path() != "/capabilities",
-        );
+        let advanced = uri.path() != "/capabilities";
+        let planner = caller == preflight::Caller::Planner;
+        let mut published = contracts.discover(&run.id, &generation, &actions, advanced);
         let mut names = vec![];
         for (name, recipe) in workspace.recipes.as_deref().into_iter().flatten() {
             if recipe.allowed(&actions) {
@@ -265,6 +263,18 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
                 names.push(name);
                 recipes.entry(name).or_insert_with(|| recipe.describe());
             }
+        }
+        // A legacy provider action alone cannot be proposed. Keep runs with
+        // advanced contracts discoverable even in the standard view.
+        if planner
+            && names.is_empty()
+            && published.is_empty()
+            && (advanced
+                || contracts
+                    .discover(&run.id, &generation, &actions, true)
+                    .is_empty())
+        {
+            continue;
         }
         if !published.is_empty() {
             contracts_by_run.insert(&run.id, published);
@@ -281,6 +291,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
+            "invocation":caller.invocation(&server),
             "contracts_by_run": contracts_by_run,
             "generation_by_run": generations,
             "runs": runs, "actions": actions, "actions_by_run": by_run,
@@ -545,24 +556,11 @@ async fn main() -> std::io::Result<()> {
         );
     }
     let app = Router::new()
-        .route("/plans/prepare", axum::routing::post(preflight::prepare))
-        .route("/plans/{id}/cancel", axum::routing::post(preflight::cancel))
-        .route("/plans/{id}/status", get(preflight::status))
-        .route("/plans/{id}/review", get(preflight::inspect))
-        .route(
-            "/plans/{id}/approve",
-            axum::routing::post(preflight::approve),
-        )
-        .route("/plans/{id}/reject", axum::routing::post(preflight::reject))
-        .route(
-            "/plans/{id}/execute",
-            axum::routing::post(preflight::execute),
-        )
+        .merge(preflight::routes())
         .route("/runtime/services", get(diagnostics))
         .route("/capabilities", get(capabilities))
         .route("/capabilities/advanced", get(capabilities))
         .route("/capabilities/all", get(capabilities))
-        .route("/plans/validate", axum::routing::post(preflight::validate))
         .route("/invoke/{contract}/{version}/{run}", get(status))
         .route("/compositions/{name}/{run}", get(status))
         .route("/read-counts/{run}", get(status))

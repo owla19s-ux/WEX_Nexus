@@ -15,6 +15,81 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+const MAX_CALLS: usize = 32;
+const MAX_BYTES: usize = 32768;
+const TTL: Duration = Duration::from_secs(300);
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PENDING: usize = 16;
+
+#[derive(Clone, Copy, Serialize)]
+enum Method {
+    #[serde(rename = "GET")]
+    Get,
+    #[serde(rename = "POST")]
+    Post,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Endpoint {
+    method: Method,
+    path: &'static str,
+}
+
+impl Endpoint {
+    const fn post(path: &'static str) -> Self {
+        Self {
+            method: Method::Post,
+            path,
+        }
+    }
+    fn mount<T: 'static>(
+        self,
+        router: axum::Router<Server>,
+        handler: impl axum::handler::Handler<T, Server>,
+    ) -> axum::Router<Server> {
+        let route = match self.method {
+            Method::Get => axum::routing::get(handler),
+            Method::Post => axum::routing::post(handler),
+        };
+        router.route(self.path, route)
+    }
+}
+
+const VALIDATE: Endpoint = Endpoint::post("/plans/validate");
+const PREPARE: Endpoint = Endpoint::post("/plans/prepare");
+const STATUS: Endpoint = Endpoint {
+    method: Method::Get,
+    path: "/plans/{id}/status",
+};
+const CANCEL: Endpoint = Endpoint::post("/plans/{id}/cancel");
+const EXECUTE: Endpoint = Endpoint::post("/plans/{id}/execute");
+
+pub fn routes() -> axum::Router<Server> {
+    let router = VALIDATE.mount(axum::Router::new(), validate);
+    let router = PREPARE.mount(router, prepare);
+    let router = STATUS.mount(router, status);
+    let router = CANCEL.mount(router, cancel);
+    EXECUTE
+        .mount(router, execute)
+        .route("/plans/{id}/review", axum::routing::get(inspect))
+        .route("/plans/{id}/approve", axum::routing::post(approve))
+        .route("/plans/{id}/reject", axum::routing::post(reject))
+}
+
+impl Caller {
+    pub fn invocation(self, server: &Server) -> Value {
+        let batch = server.plans.as_ref().map(|_| {
+            json!({
+                "approval_required":true,"prepare":PREPARE,"status":STATUS,
+                "execute":EXECUTE,"cancel":CANCEL,"ttl_seconds":TTL.as_secs(),
+                "timeout_seconds":TIMEOUT.as_secs(),"max_pending":MAX_PENDING
+            })
+        });
+        json!({"direct":self!=Self::Planner,"validate":VALIDATE,
+               "max_calls":MAX_CALLS,"max_bytes":MAX_BYTES,"batch":batch})
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
@@ -88,11 +163,11 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
     {
         return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected_json"));
     }
-    let bytes = to_bytes(req.into_body(), 32768)
+    let bytes = to_bytes(req.into_body(), MAX_BYTES)
         .await
         .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "plan_too_large"))?;
     let proposal: Proposal = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-    if !(1..=32).contains(&proposal.calls.len()) {
+    if !(1..=MAX_CALLS).contains(&proposal.calls.len()) {
         return Err(invalid);
     }
     let workspace = server
@@ -333,7 +408,7 @@ pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value>
     let id = random_id()?;
     let mut entries = plans.live()?;
     if entries.contains_key(&id)
-        || entries.values().filter(|p| p.plan.caller == caller).count() >= 16
+        || entries.values().filter(|p| p.plan.caller == caller).count() >= MAX_PENDING
     {
         return Err(BUSY);
     }
@@ -341,13 +416,13 @@ pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value>
         id.clone(),
         Pending {
             plan: Arc::new(plan),
-            expires: Instant::now() + Duration::from_secs(300),
+            expires: Instant::now() + TTL,
             confirmation: random_id()?,
             approved: false,
         },
     );
     Ok(response(
-        json!({"id":id,"expires_in_seconds":300,"approved":false}),
+        json!({"id":id,"expires_in_seconds":TTL.as_secs(),"approved":false}),
     ))
 }
 
@@ -482,7 +557,7 @@ pub async fn execute(
     let limit = pending
         .expires
         .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(30));
+        .min(TIMEOUT);
     tokio::time::timeout(limit, async {
         plan.current(&server).await?;
         let mut results = Vec::new();

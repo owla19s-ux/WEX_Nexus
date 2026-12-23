@@ -299,6 +299,56 @@ class ReadOnly(unittest.TestCase):
             return json.loads(body)
         self.assertNotIn(b"calls", body)
 
+    def test_discovered_invocation_protocol(self):
+        with service(self.root) as address:
+            client = self.client(address)
+            for token in (VIEWER, OWNER):
+                info = self.query(client, "/capabilities", token)["invocation"]
+                self.assertTrue(info["direct"])
+                self.assertIsNone(info["batch"])
+
+        access = self.root / "access.json"
+        def allow(actions):
+            access.write_text(json.dumps({"run-01": dict(generation=1, viewer=actions, owner=True)}))
+        allow(["research-status"])
+        with service(self.root, access=access, approval=True) as address:
+            client = self.client(address)
+            for path in ("/capabilities", "/capabilities/advanced", "/capabilities/all"):
+                self.assertEqual(self.query(client, path, PLANNER)["runs"], [])
+                self.assertEqual(self.query(client, path, VIEWER)["runs"], ["run-01"])
+            allow(["read-counts"])
+            catalog = self.query(client, "/capabilities/all", PLANNER)
+            info = catalog["invocation"]
+            self.assertFalse(info["direct"])
+            self.assertTrue(self.query(client, "/capabilities/all", VIEWER)["invocation"]["direct"])
+            batch = info["batch"]
+            self.assertTrue(batch["approval_required"])
+            self.assertNotIn("confirmation", json.dumps(info))
+            calls = [catalog["contracts_by_run"]["run-01"][0]["request"]]
+            self.query(client, calls[0]["path"], PLANNER, 401)
+            self.preflight(client, calls * info["max_calls"], token=PLANNER, path=info["validate"]["path"])
+            self.preflight(client, calls * (info["max_calls"] + 1), 400, PLANNER, info["validate"]["path"])
+            receipt = self.preflight(client, calls, token=PLANNER, path=batch["prepare"]["path"])
+            self.assertEqual(receipt["expires_in_seconds"], batch["ttl_seconds"])
+            def follow(action, expected=200):
+                endpoint = batch[action]
+                return self.query(client, endpoint["path"].format(id=receipt["id"]),
+                                  PLANNER, expected, endpoint["method"])
+            self.assertEqual(follow("status"), {"approved": False})
+            follow("execute", 403)
+            follow("cancel")
+            follow("status", 404)
+            receipt = self.preflight(client, calls, token=PLANNER, path=batch["prepare"]["path"])
+            base = "/plans/" + receipt["id"]
+            review = self.query(client, base + "/review", APPROVER)
+            client.request("POST", base + "/approve", headers={
+                "Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": review["confirmation"]})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            self.assertTrue(follow("status")["approved"])
+            self.assertIn("counts", follow("execute")["results"][0]["status"])
+            follow("execute", 404)
+
     def test_planner_requires_approval_and_live_provider(self):
         config = self.root / "providers.json"
         config.write_text('["fixture"]')

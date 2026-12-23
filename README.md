@@ -154,6 +154,16 @@ X-Nexus-Generation: static
 
 适用于 `progress.summary`、`progress.counts`、对应的普通读取路径和命名组合的摘要步骤。两种实现使用相同的已授权输入，切换不会改变数据目录、运行或权限。实际切换使相关在途读取和待执行方案失效，切回后也需重新申请。同值重写不换代。命名组合将同一次读取生成的摘要交给配方处理描述和分支，计算失败不会转交备用实现重跑。
 
+### 从能力目录选择调用方式
+
+三个能力目录都返回当前身份的 `invocation`。接入客户端先读这个字段，再从 `/capabilities/all` 的 `contracts_by_run` 选取请求。
+
+- `direct` 为 true 时可以按条目的 `request` 直接调用。PLANNER 的值为 false，条目中的 GET 请求只能作为方案内容。仅支持旧式查询、没有可提交契约的运行对 PLANNER 隐藏。标准视图仍保留只提供进阶契约的运行。
+- `validate` 给出预检的 `method` 和 `path`。`max_calls` 和 `max_bytes` 分别限制请求项数和整个 JSON 正文的字节数。
+- `batch` 为 null 表示未启用审批执行。启用后按 `prepare` 提交，将返回的 id 替换到 `status`、`cancel` 和 `execute` 路径的 `{id}` 中。各入口都带 HTTP 方法。`approval_required` 适用于批次执行。`ttl_seconds`、`timeout_seconds`、`max_pending` 分别为方案有效期、单批执行时限和该身份待执行方案上限。
+
+目录仅说明当前可用的调用方式。仍须逐项通过预检和执行时的授权校验。审批端的独立凭证与确认步骤见下文。
+
 ### 组合契约和批量预检
 
 `GET /capabilities/all` 在 `contracts_by_run` 同时列出已授权的基础、进阶和命名组合能力。组合使用 `composition.<id>` 名称和版本 1。例如 `GET /invoke/composition.overview/1/run-01` 与原有组合接口共用授权、执行和响应校验。调用时保留目录给出的代次和组合修订头。组合条目的 `permissions` 包含展开步骤所需的权限。
