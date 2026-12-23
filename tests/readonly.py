@@ -325,6 +325,15 @@ class ReadOnly(unittest.TestCase):
                 self.assertEqual(response.status, 200, response.read())
                 return base + "/execute"
 
+            cancelled = approved().removesuffix("/execute")
+            self.query(client, cancelled + "/cancel", VIEWER, 404, "POST")
+            self.assertEqual(self.query(client, cancelled + "/status", PLANNER), {"approved": True})
+            self.query(client, cancelled + "/cancel", PLANNER, 200, "POST")
+            self.query(client, cancelled + "/review", APPROVER, 404)
+            self.query(client, cancelled + "/execute", PLANNER, 404, "POST")
+            pending = self.preflight(client, calls, token=PLANNER, path="/plans/prepare")
+            status = "/plans/" + pending["id"] + "/status"
+            self.assertEqual(self.query(client, status, PLANNER), {"approved": False})
             execute = approved()
             self.query(client, execute, VIEWER, 404, "POST")
             for enabled in [[], ["fixture"]]:
@@ -333,6 +342,8 @@ class ReadOnly(unittest.TestCase):
                 while bool(self.query(client, "/capabilities", PLANNER)["runs"]) != bool(enabled):
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.04)
+            self.query(client, status, PLANNER, 409)
+            self.query(client, status, PLANNER, 404)
             self.query(client, execute, PLANNER, 409, "POST")
             self.assertEqual(len(self.query(client, approved(), PLANNER, 200, "POST")["results"]), 1)
 
@@ -363,6 +374,34 @@ class ReadOnly(unittest.TestCase):
                     "Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": confirmation})
                 response = client.getresponse()
                 self.assertEqual(response.status, expected, response.read())
+
+            base, confirmation = prepare()
+            generation(2)
+            approve(base, confirmation, 409)
+            generation(1)
+            self.query(client, base + "/review", APPROVER, 404)
+
+            base, confirmation = prepare()
+            access.write_text("{}")
+            body = self.query(client, base + "/review", APPROVER, 403)
+            self.assertNotIn(b"confirmation", body)
+            generation(1)
+            approve(base, confirmation, 404)
+
+            base, confirmation = prepare()
+            status = base + "/status"
+            self.query(client, status, OWNER, 404)
+            self.query(client, status, APPROVER, 401)
+            self.assertEqual(self.query(client, status, VIEWER), {"approved": False})
+            access.write_text("{")
+            approve(base, confirmation, 503)
+            generation(1)
+            approve(base, confirmation)
+            self.assertEqual(self.query(client, status, VIEWER), {"approved": True})
+            generation(2)
+            self.query(client, status, VIEWER, 409)
+            generation(1)
+            self.query(client, base + "/execute", VIEWER, 404, "POST")
 
             # Before the first successful read no directory handle has been pinned.
             copy = shutil.copytree(self.root / "a", self.root / "copy")

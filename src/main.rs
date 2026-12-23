@@ -546,6 +546,8 @@ async fn main() -> std::io::Result<()> {
     }
     let app = Router::new()
         .route("/plans/prepare", axum::routing::post(preflight::prepare))
+        .route("/plans/{id}/cancel", axum::routing::post(preflight::cancel))
+        .route("/plans/{id}/status", get(preflight::status))
         .route("/plans/{id}/review", get(preflight::inspect))
         .route(
             "/plans/{id}/approve",

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -255,7 +255,7 @@ impl Checked {
 }
 
 struct Pending {
-    plan: Checked,
+    plan: Arc<Checked>,
     expires: Instant,
     confirmation: String,
     approved: bool,
@@ -281,6 +281,36 @@ impl Plans {
         entries.retain(|_, p| p.expires > now);
         Ok(entries)
     }
+    // Authenticate the request before reading policy. Never keep the pending
+    // map locked across I/O or revive a plan consumed during the check.
+    async fn with_current(
+        &self,
+        server: &Server,
+        id: &str,
+        authorize: impl FnOnce(&Pending) -> Result<(), Error>,
+        finish: impl FnOnce(&mut Pending) -> Value,
+    ) -> Reply<Value> {
+        let plan = {
+            let entries = self.live()?;
+            let pending = entries.get(id).ok_or(MISSING)?;
+            authorize(pending)?;
+            pending.plan.clone()
+        };
+        let result = plan.current(server).await;
+        let mut entries = self.live()?;
+        let pending = entries
+            .get_mut(id)
+            .filter(|p| Arc::ptr_eq(&plan, &p.plan))
+            .ok_or(MISSING)?;
+        if let Err(error) = result {
+            if matches!(error.0, StatusCode::FORBIDDEN | StatusCode::CONFLICT) {
+                entries.remove(id);
+            }
+            return Err(error);
+        }
+        Ok(response(finish(pending)))
+    }
+
     fn reviewer(&self, req: &Request) -> Result<(), Error> {
         if crate::bearer(req.headers(), req.uri())? != self.token {
             return Err((StatusCode::UNAUTHORIZED, "invalid_session"));
@@ -310,7 +340,7 @@ pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value>
     entries.insert(
         id.clone(),
         Pending {
-            plan,
+            plan: Arc::new(plan),
             expires: Instant::now() + Duration::from_secs(300),
             confirmation: random_id()?,
             approved: false,
@@ -328,11 +358,36 @@ pub async fn inspect(
 ) -> Reply<Value> {
     let plans = server.plans.as_ref().ok_or(MISSING)?;
     plans.reviewer(&req)?;
-    let entries = plans.live()?;
-    let pending = entries.get(&id).ok_or(MISSING)?;
-    Ok(response(
-        json!({"id":id,"caller":pending.plan.caller,"calls":pending.plan.calls,"confirmation":pending.confirmation,"approved":pending.approved}),
-    ))
+    plans
+        .with_current(
+            &server,
+            &id,
+            |_| Ok(()),
+            |pending| {
+                json!({
+                    "id":id,"caller":pending.plan.caller,"calls":pending.plan.calls,
+                    "confirmation":pending.confirmation,"approved":pending.approved
+                })
+            },
+        )
+        .await
+}
+
+pub async fn status(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Reply<Value> {
+    let plans = server.plans.as_ref().ok_or(MISSING)?;
+    let caller = caller(&server, req.headers(), req.uri())?;
+    plans
+        .with_current(
+            &server,
+            &id,
+            |pending| (pending.plan.caller == caller).then_some(()).ok_or(MISSING),
+            |pending| json!({"approved":pending.approved}),
+        )
+        .await
 }
 
 async fn empty(req: Request) -> Result<(), Error> {
@@ -357,13 +412,37 @@ pub async fn approve(
         return Err(invalid);
     }
     empty(req).await?;
+    plans
+        .with_current(
+            &server,
+            &id,
+            |pending| {
+                (confirmation == pending.confirmation)
+                    .then_some(())
+                    .ok_or(invalid)
+            },
+            |pending| {
+                pending.approved = true;
+                json!({"approved":true})
+            },
+        )
+        .await
+}
+
+pub async fn cancel(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Reply<Value> {
+    let plans = server.plans.as_ref().ok_or(MISSING)?;
+    let caller = caller(&server, req.headers(), req.uri())?;
+    empty(req).await?;
     let mut entries = plans.live()?;
-    let pending = entries.get_mut(&id).ok_or(MISSING)?;
-    if confirmation != pending.confirmation {
-        return Err(invalid);
+    if entries.get(&id).is_none_or(|p| p.plan.caller != caller) {
+        return Err(MISSING);
     }
-    pending.approved = true;
-    Ok(response(json!({"approved":true})))
+    entries.remove(&id);
+    Ok(response(json!({"cancelled":true})))
 }
 
 pub async fn reject(
