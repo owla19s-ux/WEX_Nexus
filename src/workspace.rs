@@ -19,6 +19,12 @@ pub struct Discovery {
     pub recipes: Option<Arc<Catalog>>,
 }
 
+pub struct PlanSnapshot {
+    runs_lease: Lease,
+    pub runs: Arc<Vec<Run>>,
+    pub recipes: Catalog,
+}
+
 pub struct Query {
     runs: Lease,
     recipe: Result<Option<Arc<Recipe>>, Error>,
@@ -263,21 +269,65 @@ impl Runtime {
         Ok(Query { runs, recipe })
     }
 
-    pub fn validate_query(&self, query: &Query) -> Result<RwLockReadGuard<'_, Scope>, Error> {
+    // Plans depend on the registry and each selected recipe, not the whole catalog.
+    pub fn plan_snapshot<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Result<PlanSnapshot, Error> {
+        let scope = self.scope.read().map_err(|_| UNAVAILABLE)?;
+        let runs_lease = scope.acquire("runs").ok_or(UNAVAILABLE)?;
+        let mut recipes = Catalog::new();
+        if let Some(active) = scope.acquire("recipes") {
+            let catalog = active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?;
+            for id in ids {
+                if let Some(recipe) = catalog.get(id) {
+                    recipes.insert(id.to_owned(), recipe.clone());
+                }
+            }
+        }
+        Ok(PlanSnapshot {
+            runs: runs_lease
+                .get::<Arc<Vec<Run>>>()
+                .ok_or(UNAVAILABLE)?
+                .clone(),
+            runs_lease,
+            recipes,
+        })
+    }
+
+    pub fn validate_registry(
+        &self,
+        snapshot: &PlanSnapshot,
+    ) -> Result<RwLockReadGuard<'_, Scope>, Error> {
+        self.validate_runs(&snapshot.runs_lease)
+    }
+
+    fn validate_runs(&self, runs: &Lease) -> Result<RwLockReadGuard<'_, Scope>, Error> {
         let guard = self.scope.read().map_err(|_| UNAVAILABLE)?;
         let stale = (StatusCode::CONFLICT, "stale_response");
-        if !guard.current("runs", &query.runs) {
+        if !guard.current("runs", runs) {
             return Err(stale);
         }
+        Ok(guard)
+    }
+
+    pub fn validate_recipe(guard: &Scope, recipe: &Arc<Recipe>) -> Result<(), Error> {
+        let stale = (StatusCode::CONFLICT, "stale_response");
+        let active = guard.acquire("recipes").ok_or(stale)?;
+        let current = active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?;
+        if !current
+            .get(&recipe.id)
+            .is_some_and(|r| Arc::ptr_eq(r, recipe))
+        {
+            return Err(stale);
+        }
+        Ok(())
+    }
+
+    pub fn validate_query(&self, query: &Query) -> Result<RwLockReadGuard<'_, Scope>, Error> {
+        let guard = self.validate_runs(&query.runs)?;
         if let Some(recipe) = query.recipe.as_ref().map_err(|e| *e)? {
-            let active = guard.acquire("recipes").ok_or(stale)?;
-            let current = active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?;
-            if !current
-                .get(&recipe.id)
-                .is_some_and(|r| Arc::ptr_eq(r, recipe))
-            {
-                return Err(stale);
-            }
+            Self::validate_recipe(&guard, recipe)?;
         }
         Ok(guard)
     }

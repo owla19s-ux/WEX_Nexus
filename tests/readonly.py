@@ -104,6 +104,40 @@ class ReadOnly(unittest.TestCase):
                              "workspace": dict(ready, needs=["runs", "recipes"])},
             })
 
+    def test_plan_tracks_only_selected_recipes(self):
+        config = self.root / "recipes.json"
+        recipes = json.loads(Path("compositions.json").read_bytes())
+        config.write_text(json.dumps(recipes))
+        with service(self.root, approval=True, compositions=config, reload=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]["run-01"]
+            requests = {i["description"]["contract"]["name"]: i["request"] for i in catalog}
+
+            def approved(*names):
+                calls = [requests[name] for name in names]
+                plan = self.preflight(client, calls, token=PLANNER, path="/plans/prepare")
+                base = "/plans/" + plan["id"]
+                review = self.query(client, base + "/review", APPROVER)
+                client.request("POST", base + "/approve", headers={
+                    "Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": review["confirmation"]})
+                response = client.getresponse()
+                self.assertEqual(response.status, 200, response.read())
+                return base + "/execute"
+
+            plain = approved("progress.counts")
+            mixed = approved("progress.summary", "composition.overview")
+            stale = approved("progress.summary", "composition.brief")
+            for present in (False, True):
+                config.write_text(json.dumps([r for r in recipes if present or r["id"] != "brief"]))
+                deadline = time.monotonic() + 4
+                while ("brief" in self.query(client, "/capabilities", PLANNER)["compositions"]) != present:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.04)
+            self.query(client, stale, PLANNER, 409, "POST")
+            self.assertEqual(len(self.query(client, plain, PLANNER, 200, "POST")["results"]), 1)
+            results = self.query(client, mixed, PLANNER, 200, "POST")["results"]
+            self.assertEqual(results[1]["composition"]["id"], "overview")
+
     def test_compute_failover(self):
         config = self.root / "primary.json"
         config.write_text("true")

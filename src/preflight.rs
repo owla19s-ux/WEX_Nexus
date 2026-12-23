@@ -95,7 +95,14 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
     if !(1..=32).contains(&proposal.calls.len()) {
         return Err(invalid);
     }
-    let workspace = server.runtime.acquire()?;
+    let workspace = server
+        .runtime
+        .plan_snapshot(proposal.calls.iter().filter_map(|call| {
+            call.path
+                .strip_prefix("/invoke/composition.")?
+                .split_once('/')
+                .map(|(id, _)| id)
+        }))?;
     let contracts = server.runtime.contracts()?;
     let (review, leases) = resolve(
         server,
@@ -121,13 +128,13 @@ async fn resolve(
     server: &Server,
     owner: bool,
     proposal: &Proposal,
-    workspace: &workspace::Discovery,
+    workspace: &workspace::PlanSnapshot,
     previous: &[workspace::BoundRun],
     contracts: &std::sync::Arc<crate::contracts::Api>,
 ) -> Result<(Vec<Value>, Vec<workspace::BoundRun>), Error> {
     let mut leases = Vec::new();
     let policy = grants(server).await?;
-    let scope = server.runtime.validate(workspace)?;
+    let scope = server.runtime.validate_registry(workspace)?;
     server.runtime.validate_contracts(contracts)?;
     for bound in previous {
         bound.validate(&scope)?;
@@ -154,10 +161,10 @@ async fn resolve(
         let published = if let Some(id) = name.strip_prefix("composition.") {
             let recipe = workspace
                 .recipes
-                .as_ref()
-                .and_then(|c| c.get(id))
+                .get(id)
                 .filter(|r| r.allowed(&actions) && *version == "1")
                 .ok_or(denied)?;
+            workspace::Runtime::validate_recipe(&scope, recipe)?;
             recipe.contract(&run.id, &generation)
         } else {
             contracts
@@ -188,7 +195,7 @@ struct Checked {
     caller: Caller,
     proposal: Proposal,
     calls: Vec<Value>,
-    workspace: workspace::Discovery,
+    workspace: workspace::PlanSnapshot,
     leases: Vec<workspace::BoundRun>,
 }
 
