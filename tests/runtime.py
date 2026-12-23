@@ -264,7 +264,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
 """)
         binary.chmod(0o700)
         calls = self.root / "a" / "calls"
-        with api.service(self.root, binary, access, compositions=config, reload=True) as address:
+        with api.service(self.root, binary, access, compositions=config, reload=True, approval=True) as address:
             client = self.client(address)
             path = "/compositions/report/run-01"
             self.assertNotIn("report", self.query(client, "/capabilities", api.VIEWER)["compositions"])
@@ -287,6 +287,23 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             nested = self.query(client, bundle, api.OWNER)
             self.assertEqual(len(calls.read_text().splitlines()), 4)
             self.assertEqual(nested["composition"]["branches"]["digest"], "report")
+            def inspect_bundle():
+                catalog = self.query(client, "/capabilities/all", api.OWNER)
+                entry = next(item for item in catalog["contracts_by_run"]["run-01"]
+                             if item["request"]["path"] == bundle)
+                plan = self.preflight(client, [entry["request"]], token=api.OWNER, path="/plans/prepare")
+                review = self.query(client, "/plans/" + plan["id"] + "/review", api.APPROVER)
+                self.assertEqual(review["calls"], [entry])
+                graph = entry["composition"]["dependencies"]
+                self.assertEqual(set(graph), {"digest", "brief", "exceptions"})
+                self.assertEqual(graph["digest"]["inputs"], ["exceptions", "brief"])
+                for name, node in graph.items():
+                    self.assertEqual(node["revision"], catalog["compositions"][name]["revision"])
+                    self.assertEqual(node["label"], catalog["compositions"][name]["label"])
+                return entry["composition"]
+
+            original = inspect_bundle()
+            self.assertEqual(original, nested["composition"])
             texts = result["status"]["branches"]
             self.assertEqual(nested["status"]["branches"]["digest"],
                              items[-1]["label"] + "：" + texts["exceptions"] + "\n" +
@@ -297,6 +314,10 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             while discover()["revision"] == first["revision"]:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.05)
+            updated = inspect_bundle()
+            self.assertEqual(original["dependencies"]["brief"], updated["dependencies"]["brief"])
+            self.assertNotEqual(original["dependencies"]["digest"]["revision"],
+                                updated["dependencies"]["digest"]["revision"])
             client.request("GET", path, headers={"Authorization": f"Bearer {api.OWNER}",
                            "X-Nexus-Composition-Revision": first["revision"]})
             response = client.getresponse()

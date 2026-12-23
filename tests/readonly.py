@@ -730,6 +730,12 @@ class ReadOnly(unittest.TestCase):
                 brief = self.query(client, "/compositions/brief/" + run, OWNER)
                 alerts = self.query(client, "/compositions/alerts/" + run, OWNER)
                 self.assertEqual(brief["status"]["summary"], alerts["status"]["summary"])
+                graph = brief["composition"]["dependencies"]
+                self.assertEqual(set(graph), {"base", "alias"})
+                self.assertEqual(graph["alias"]["use"], "base")
+                self.assertNotIn("use", graph["base"])
+                for name, node in graph.items():
+                    self.assertEqual(node["revision"], before[name]["revision"])
                 self.assertEqual(brief["composition"]["uses"], ["alias", "base"])
                 self.assertEqual(brief["composition"]["steps"], ["read-counts", "summarize", "describe"])
             items[3]["label"] = "updated"
@@ -743,6 +749,10 @@ class ReadOnly(unittest.TestCase):
                 time.sleep(0.05)
             for name in ("base", "alias", "brief", "alerts"):
                 self.assertNotEqual(before[name]["revision"], after[name]["revision"])
+            updated = self.query(client, path, OWNER)["composition"]["dependencies"]
+            self.assertEqual(updated["base"]["label"], "updated")
+            for name, node in updated.items():
+                self.assertEqual(node["revision"], after[name]["revision"])
             self.assertEqual(before["other"], after["other"])
             client.request("GET", path, headers={"Authorization": f"Bearer {OWNER}",
                            "X-Nexus-Composition-Revision": before["brief"]["revision"]})

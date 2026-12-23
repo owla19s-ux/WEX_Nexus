@@ -237,6 +237,7 @@ impl Runtime {
                 }
             }
         }
+        crate::composition::link_dependencies(&mut catalog);
         let next = Arc::new(catalog);
         scope
             .update_checked("recipes", move |_| Ok(next.clone()))

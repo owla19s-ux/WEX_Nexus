@@ -106,7 +106,9 @@ impl Definition {
     }
 }
 
+#[derive(Clone)]
 pub struct Recipe {
+    reference: Option<Arc<Recipe>>,
     strategy: Strategy,
     expanded: usize,
     inputs: Vec<String>,
@@ -189,6 +191,7 @@ fn compile_with(bytes: &[u8], registry: &Registry) -> io::Result<Catalog> {
             }
         }
         let recipe = Recipe {
+            reference: None,
             strategy: linear,
             expanded: 1,
             inputs: vec![],
@@ -258,6 +261,7 @@ fn compile_with(bytes: &[u8], registry: &Registry) -> io::Result<Catalog> {
             catalog.insert(
                 id.clone(),
                 Arc::new(Recipe {
+                    reference: None,
                     strategy,
                     expanded,
                     inputs: if ordered {
@@ -278,7 +282,45 @@ fn compile_with(bytes: &[u8], registry: &Registry) -> io::Result<Catalog> {
     if catalog.len() != indexed.len() {
         return Err(invalid());
     }
+    link_dependencies(&mut catalog);
     Ok(catalog)
+}
+
+// Resolve links against the final catalog after unchanged revisions have been
+// retained. Linear references precede organizations, then smaller subgraphs
+// precede their parents. No live registry lookup is needed during a receipt.
+pub fn link_dependencies(catalog: &mut Catalog) {
+    let mut order: Vec<_> = catalog
+        .values()
+        .map(|r| (r.expanded, r.dependencies.len(), r.id.clone()))
+        .collect();
+    order.sort_unstable();
+    for (_, _, id) in order {
+        let recipe = &catalog[&id];
+        let reference = recipe
+            .dependencies
+            .first()
+            .map(|(name, _)| catalog[name].clone());
+        let same_reference = match (&recipe.reference, &reference) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_reference
+            && recipe
+                .branches
+                .iter()
+                .all(|(name, branch)| Arc::ptr_eq(branch, &catalog[name]))
+        {
+            continue;
+        }
+        let mut linked = recipe.as_ref().clone();
+        linked.reference = reference;
+        for (name, branch) in &mut linked.branches {
+            *branch = catalog[name].clone();
+        }
+        catalog.insert(id, Arc::new(linked));
+    }
 }
 
 fn revision() -> io::Result<String> {
@@ -298,6 +340,8 @@ pub type PlanKey = (&'static str, Vec<Step>, Vec<(String, TextOutput)>);
 
 #[derive(Serialize)]
 pub struct Receipt {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    dependencies: BTreeMap<String, Dependency>,
     #[serde(skip_serializing_if = "Option::is_none")]
     organization: Option<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -309,6 +353,18 @@ pub struct Receipt {
     uses: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     branches: BTreeMap<String, TextOutput>,
+}
+
+#[derive(Serialize)]
+struct Dependency {
+    revision: String,
+    label: String,
+    organization: &'static str,
+    steps: Vec<Step>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<String>,
+    #[serde(rename = "use", skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
 }
 
 impl Recipe {
@@ -349,9 +405,32 @@ impl Recipe {
         )
     }
 
+    fn collect_dependencies(&self, nodes: &mut BTreeMap<String, Dependency>) {
+        for child in self.reference.iter().chain(self.branches.values()) {
+            if nodes.contains_key(&child.id) {
+                continue;
+            }
+            nodes.insert(
+                child.id.clone(),
+                Dependency {
+                    revision: child.revision.clone(),
+                    label: child.label.clone(),
+                    organization: child.strategy.name,
+                    steps: child.steps.clone(),
+                    inputs: child.inputs.clone(),
+                    reference: child.reference.as_ref().map(|r| r.id.clone()),
+                },
+            );
+            child.collect_dependencies(nodes);
+        }
+    }
+
     // Capture the exact definition held by the validated query, never a fresh lookup.
     pub fn receipt(&self) -> Receipt {
+        let mut dependencies = BTreeMap::new();
+        self.collect_dependencies(&mut dependencies);
         Receipt {
+            dependencies,
             organization: (!self.inputs.is_empty()).then_some(self.strategy.name),
             inputs: self.inputs.clone(),
             id: self.id.clone(),

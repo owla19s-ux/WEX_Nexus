@@ -120,6 +120,10 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 {"id":"bundle","label":"报告与进度","steps":[{"join":["digest","brief"]}]}
 ```
 
+**核对依赖**　`/capabilities/all` 的组合条目、方案预检、审批详情与调用回执共用 `composition.dependencies`。它按组合 ID 列出该次调用涉及的子项，包含显示名、修订号、组织策略和展开步骤。无子项时省略。共享子项只列一次，不能据此推断只使用一次。
+
+例如从 bundle 的 `inputs` 找到 digest，再读 `dependencies.digest.inputs` 确认报告内部的文本顺序。线性引用从根的 `uses` 首项开始，按子项的 `use` 逐层追踪。不要用对象键顺序推断执行顺序。核对历史回执时使用其自带的修订信息，避免混入当前目录的配置。
+
 目录和回执中 `branches.digest` 为 `report`。各层复用同一次读取和摘要，按所有输入检查权限。任一内层配方换代会刷新依赖它的外层版本。加载时按依赖顺序编译，支持前向引用。组织策略最多嵌套 8 层，每个顶层组合展开后最多 128 个节点，包含根节点和线性输入，共享输入按出现次数计。循环、缺失输入、混用不同读取步骤、超限均拒绝加载。join 返回分支映射，不能作为文本输入。
 
 
