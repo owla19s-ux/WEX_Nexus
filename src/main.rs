@@ -48,6 +48,8 @@ struct Plan {
 #[derive(Serialize)]
 struct Observation {
     #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<preflight::Call>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     composition: Option<composition::Receipt>,
     actions: Vec<Operation>,
     generation: String,
@@ -299,12 +301,12 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
         let generation = generation_token(rule);
         let advanced = uri.path() != "/capabilities";
         let planner = caller == preflight::Caller::Planner;
-        let mut published = contracts.discover(&run.id, &generation, &actions, advanced);
+        let mut published = contracts.discover(&bound, &generation, &actions, advanced);
         let mut names = vec![];
         for (name, recipe) in workspace.recipes.as_deref().into_iter().flatten() {
             if recipe.allowed(&actions) {
                 if uri.path() == "/capabilities/all" {
-                    published.push(recipe.contract(&run.id, &generation));
+                    published.push(recipe.contract(&bound, &contracts, &generation));
                 }
                 names.push(name);
                 recipes.entry(name).or_insert_with(|| recipe.describe());
@@ -317,15 +319,12 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
             && published.is_empty()
             && (advanced
                 || contracts
-                    .discover(&run.id, &generation, &actions, true)
+                    .discover(&bound, &generation, &actions, true)
                     .is_empty())
         {
             continue;
         }
         if !published.is_empty() {
-            for entry in &mut published {
-                bound.pin(&contracts, entry);
-            }
             contracts_by_run.insert(&run.id, published);
         }
         generations.insert(&run.id, generation);
@@ -486,6 +485,7 @@ async fn invoke(
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Observation {
+            request: preflight::Call::resolved(active, &contracts, &generation, operation, recipe),
             composition: recipe.map(composition::Recipe::receipt),
             actions,
             generation,

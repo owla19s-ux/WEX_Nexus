@@ -44,6 +44,13 @@ const ROUTES: [(Description, Operation); 2] = [
     ),
 ];
 
+pub fn contract(op: Operation) -> Option<Contract> {
+    ROUTES
+        .iter()
+        .find(|(_, operation)| *operation == op)
+        .map(|(d, _)| d.contract)
+}
+
 pub fn operation(name: &str, version: &str) -> Option<Operation> {
     ROUTES
         .iter()
@@ -129,7 +136,7 @@ impl Api {
 
     pub fn discover(
         &self,
-        run: &str,
+        bound: &crate::workspace::BoundRun,
         generation: &str,
         actions: &[Operation],
         advanced: bool,
@@ -142,8 +149,7 @@ impl Api {
                 let op = ROUTES.iter().find(|(key, _)| key.contract == c).unwrap().1;
                 let sets=crate::permission_sets(&crate::Rights::from([op]),actions);
                 json!({"description":description,"permission":op,"permission_sets":sets,"effect":"read-only",
-                "request":{"method":"GET","path":format!("/invoke/{}/{}/{}",c.name,c.version,run),
-                           "headers":{"X-Nexus-Generation":generation}}})
+                "request":crate::preflight::Call::resolved(bound,self,generation,op,None)})
             })
             .collect()
     }
@@ -156,12 +162,7 @@ impl Api {
         recipe: Option<&composition::Recipe>,
     ) -> Result<Value, Error> {
         let deny = (StatusCode::FORBIDDEN, "denied");
-        let contract = ROUTES
-            .iter()
-            .find(|(_, operation)| *operation == op)
-            .ok_or(deny)?
-            .0
-            .contract;
+        let contract = contract(op).ok_or(deny)?;
         let permit = |s: &Selected| permitted(s, actions);
         let bound = self
             .catalog

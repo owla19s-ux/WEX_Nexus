@@ -96,12 +96,47 @@ struct Proposal {
     calls: Vec<Call>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Call {
+pub struct Call {
     method: String,
     path: String,
     headers: Pins,
+}
+
+impl Call {
+    // Reconstruct from the resolved contract, never copy caller-supplied headers.
+    pub fn resolved(
+        bound: &workspace::BoundRun,
+        api: &crate::contracts::Api,
+        generation: &str,
+        op: crate::Operation,
+        recipe: Option<&crate::composition::Recipe>,
+    ) -> Option<Self> {
+        let run = &bound.run.id;
+        let path = if let Some(r) = recipe {
+            format!("/invoke/composition.{}/1/{run}", r.id)
+        } else {
+            let contract = crate::contracts::contract(op)?;
+            format!("/invoke/{}/{}/{run}", contract.name, contract.version)
+        };
+        Some(Self {
+            method: "GET".into(),
+            path,
+            headers: Pins {
+                binding: bound.binding(api),
+                generation: generation.into(),
+                revision: recipe.map(|r| r.revision.clone()),
+            },
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct BatchResult {
+    index: usize,
+    #[serde(flatten)]
+    observation: crate::Observation,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -264,25 +299,27 @@ async fn resolve(
         let actions = permitted(&bound.run, owner, policy.as_ref());
         let grant = policy.as_ref().and_then(|p| p.get(&run.id));
         let generation = generation_token(grant);
-        let (mut published, required) = if let Some(id) = name.strip_prefix("composition.") {
+        let (published, required) = if let Some(id) = name.strip_prefix("composition.") {
             let recipe = workspace
                 .recipes
                 .get(id)
                 .filter(|r| r.allowed(&actions) && *version == "1")
                 .ok_or(denied)?;
             workspace::Runtime::validate_recipe(&scope, recipe)?;
-            (recipe.contract(&run.id, &generation), recipe.permissions())
+            (
+                recipe.contract(&bound, contracts, &generation),
+                recipe.permissions(),
+            )
         } else {
             let op = crate::contracts::operation(name, version).ok_or(denied)?;
             let entry = contracts
-                .discover(&run.id, &generation, &actions, true)
+                .discover(&bound, &generation, &actions, true)
                 .into_iter()
                 .find(|v| v["request"]["path"] == call.path)
                 .ok_or(denied)?;
             (entry, crate::Rights::from([op]))
         };
-        bound.pin(contracts, &mut published);
-        if published["request"]["headers"] != json!(call.headers) {
+        if published["request"] != json!(call) {
             return Err((StatusCode::CONFLICT, "stale_response"));
         }
         if let Some(old) = previous.get(index) {
@@ -612,12 +649,18 @@ pub async fn execute(
             // A different run or provider may have changed during this read.
             // Recheck before dispatching another call or releasing the last result.
             plan.current(&server).await?;
-            results.push(result);
+            if result.request.as_ref() != Some(call) {
+                return Err(STALE);
+            }
+            results.push(BatchResult {
+                index: results.len(),
+                observation: result,
+            });
         }
         if Instant::now() >= pending.expires {
             return Err(STALE);
         }
-        Ok(response(json!({"results":results})))
+        Ok(response(json!({"plan_id":id,"results":results})))
     })
     .await
     .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "plan_timeout"))?

@@ -451,14 +451,18 @@ impl Recipe {
             .iter()
             .all(|op| op.satisfied(|a| actions.contains(&a)))
     }
-    pub fn contract(&self, run: &str, generation: &str) -> Value {
+    pub fn contract(
+        &self,
+        bound: &crate::workspace::BoundRun,
+        api: &crate::contracts::Api,
+        generation: &str,
+    ) -> Value {
         let name = format!("composition.{}", self.id);
         let permissions = self.permissions();
         json!({"description":{"contract":{"name":name,"version":1},"domain":"progress",
             "title":self.label,"level":"standard","input":"PopulationReading","output":"CompositionResult"},
             "permission":"progress","permissions":permissions,"permission_sets":[permissions],"effect":"read-only","composition":self.receipt(),
-            "request":{"method":"GET","path":format!("/invoke/{name}/1/{run}"),
-            "headers":{"X-Nexus-Generation":generation,"X-Nexus-Composition-Revision":self.revision}}})
+            "request":crate::preflight::Call::resolved(bound,api,generation,Operation::Progress,Some(self))})
     }
 
     pub fn describe(&self) -> Value {

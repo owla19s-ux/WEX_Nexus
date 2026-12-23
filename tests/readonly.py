@@ -165,6 +165,7 @@ class ReadOnly(unittest.TestCase):
                 results = []
                 for call in calls:
                     value = self.query(client, call["path"], VIEWER)
+                    self.assertEqual(value.pop("request"), call)
                     value["status"].pop("read_at_ms")
                     results.append(value)
                     self.query(client, call["path"].replace("run-01", "run-02"), VIEWER, 403)
@@ -279,6 +280,7 @@ class ReadOnly(unittest.TestCase):
                 legacy = self.query(client, "/" + item["permission"] + "/run-01", VIEWER)
                 for value in (result, legacy):
                     value["status"].pop("read_at_ms")
+                self.assertEqual(result["request"], request)
                 self.assertEqual(result, legacy)
 
             path = summary["request"]["path"]
@@ -501,7 +503,13 @@ class ReadOnly(unittest.TestCase):
                 "run-01": dict(generation=1, owner=True, viewer=True),
                 "run-02": dict(generation=2, owner=True, viewer=False),
             }))
-            results = self.query(client, execute, VIEWER, 200, "POST")["results"]
+            batch = self.query(client, execute, VIEWER, 200, "POST")
+            self.assertEqual(batch["plan_id"], base.split("/")[-1])
+            results = batch["results"]
+            self.assertEqual([r["index"] for r in results], [0, 1, 2])
+            self.assertEqual([r["request"] for r in results], calls)
+            self.assertNotIn(confirmation, json.dumps(batch))
+            self.assertNotIn(VIEWER, json.dumps(batch))
             self.assertEqual([r.get("composition") for r in results], [None, published[1]["composition"], None])
             self.query(client, execute, VIEWER, 404, "POST")
 

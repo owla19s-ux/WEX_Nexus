@@ -82,10 +82,6 @@ impl BoundRun {
         format!("{}.{}", self.revision, api.revision)
     }
 
-    pub fn pin(&self, api: &crate::contracts::Api, entry: &mut serde_json::Value) {
-        entry["request"]["headers"]["X-Nexus-Binding"] = self.binding(api).into();
-    }
-
     pub fn validate(&self, scope: &Scope) -> Result<(), Error> {
         if !scope.current(&provider_key(self.run.provider.name), &self.lease) {
             return Err((StatusCode::CONFLICT, "stale_response"));
