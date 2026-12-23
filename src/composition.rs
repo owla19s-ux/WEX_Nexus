@@ -320,23 +320,29 @@ impl Recipe {
         }
     }
 
+    pub fn permissions(&self) -> crate::Rights {
+        self.steps
+            .iter()
+            .map(|s| s.signature().permission)
+            .chain(
+                self.branches
+                    .values()
+                    .flat_map(|branch| branch.permissions()),
+            )
+            .collect()
+    }
+
     pub fn allowed(&self, actions: &[Operation]) -> bool {
-        self.branches.values().all(|branch| branch.allowed(actions))
-            && self
-                .steps
-                .iter()
-                .all(|s| actions.contains(&s.signature().permission))
+        self.permissions()
+            .iter()
+            .all(|op| op.satisfied(|a| actions.contains(&a)))
     }
     pub fn contract(&self, run: &str, generation: &str) -> Value {
         let name = format!("composition.{}", self.id);
-        let permissions: std::collections::BTreeSet<_> = self
-            .steps
-            .iter()
-            .map(|step| step.signature().permission)
-            .collect();
+        let permissions = self.permissions();
         json!({"description":{"contract":{"name":name,"version":1},"domain":"progress",
             "title":self.label,"level":"standard","input":"PopulationReading","output":"CompositionResult"},
-            "permission":"progress","permissions":permissions,"effect":"read-only","composition":self.receipt(),
+            "permission":"progress","permissions":permissions,"permission_sets":[permissions],"effect":"read-only","composition":self.receipt(),
             "request":{"method":"GET","path":format!("/invoke/{name}/1/{run}"),
             "headers":{"X-Nexus-Generation":generation,"X-Nexus-Composition-Revision":self.revision}}})
     }

@@ -443,6 +443,9 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             receipt = self.preflight(client, calls, token=api.OWNER, path="/plans/prepare")
             base = "/plans/" + receipt["id"]
             review = self.query(client, base + "/review", api.APPROVER)
+            self.assertEqual(set(review["permission_sets_by_run"]), {"run-01", "run-02"})
+            for choices in review["permission_sets_by_run"].values():
+                self.assertCountEqual(choices, [["progress", "research-status"], ["progress", "read-counts"]])
             client.request("POST", base + "/approve", headers={
                 "Authorization": f"Bearer {api.APPROVER}", "X-Nexus-Confirmation": review["confirmation"]})
             response = client.getresponse()

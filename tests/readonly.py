@@ -417,6 +417,7 @@ class ReadOnly(unittest.TestCase):
                 review = self.query(client, base + "/review", APPROVER)
                 self.assertEqual(review["calls"], published)
                 self.assertEqual(review["caller"], "viewer")
+                self.assertEqual(review["permission_sets_by_run"], {"run-01": [["progress", "read-counts"]]})
                 return base, review["confirmation"]
 
             def approve(base, confirmation, expected=200):
@@ -494,6 +495,36 @@ class ReadOnly(unittest.TestCase):
             body = self.query(client, base + "/execute", VIEWER, 409, "POST")
             self.assertNotIn(b"results", body)
             self.query(client, base + "/execute", VIEWER, 404, "POST")
+
+    def test_minimal_permission_sets(self):
+        access = self.root / "access.json"
+        def grant(actions):
+            access.write_text(json.dumps({"run-01": dict(generation=1, owner=True, viewer=actions)}))
+        grant(True)
+        with service(self.root, access=access, approval=True) as address:
+            client = self.client(address)
+            def catalog():
+                by_run = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]
+                return {i["description"]["contract"]["name"]: i for i in by_run.get("run-01", [])}
+            items = catalog()
+            counts = ["progress", "read-counts"]
+            status = ["progress", "research-status"]
+            self.assertCountEqual(items["progress.summary"]["permission_sets"], [status, counts])
+            self.assertEqual(items["progress.counts"]["permission_sets"], [["read-counts"]])
+            self.assertEqual(items["composition.brief"]["permission_sets"], [status])
+            self.assertEqual(items["composition.overview"]["permission_sets"], [counts])
+            for name, item in items.items():
+                for permissions in item["permission_sets"]:
+                    grant(permissions)
+                    entry = catalog()[name]
+                    self.assertEqual(entry["permission_sets"], [permissions])
+                    self.assertEqual(self.preflight(client, [entry["request"]], token=PLANNER)["calls"], [entry])
+                    self.query(client, entry["request"]["path"], VIEWER)
+                    for missing in permissions:
+                        grant([op for op in permissions if op != missing])
+                        self.assertNotIn(name, catalog())
+                        self.preflight(client, [entry["request"]], 403, PLANNER)
+                        self.query(client, entry["request"]["path"], VIEWER, 403)
 
     def test_mixed_preflight_and_composition_dispatch(self):
         access = self.root / "access.json"

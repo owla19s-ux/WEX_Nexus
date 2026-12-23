@@ -168,6 +168,10 @@ X-Nexus-Generation: static
 
 `GET /capabilities/all` 在 `contracts_by_run` 同时列出已授权的基础、进阶和命名组合能力。组合使用 `composition.<id>` 名称和版本 1。例如 `GET /invoke/composition.overview/1/run-01` 与原有组合接口共用授权、执行和响应校验。调用时保留目录给出的代次和组合修订头。组合条目的 `permissions` 包含展开步骤所需的权限。
 
+每个契约条目的 `permission_sets` 列出在当前运行上已获准、足以调用该能力的最小权限组合。外层任选一组，组内权限全部需要。例如进度摘要可使用 `["progress","read-counts"]` 或 `["progress","research-status"]`。如果仅获准第一种，目录只列第一种。命名组合按配方指定的读取步骤展开，不能随意替换。原有 `permission` 表示入口动作，不能单凭它判定可调用性。
+
+审批端的 `GET /plans/{id}/review` 还返回 `permission_sets_by_run`。每个运行独立列出覆盖该运行全部调用的最小权限组合。重复调用不增加权限，原始次数和顺序保留在 `calls` 中。例如同时请求进度摘要和完整计数，已有的计数权限可满足摘要的读取要求，不必额外授予研究状态权限。审批不会创建或扩大授权。
+
 将目录条目的 `request` 对象按计划顺序放进 `calls` 数组，使用本次会话的 Authorization 头向 `POST /plans/validate` 提交 application/json。下面是未启用动态授权时的单项示例。
 
 ```json

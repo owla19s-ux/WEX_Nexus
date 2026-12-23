@@ -53,9 +53,9 @@ pub fn operation(name: &str, version: &str) -> Option<Operation> {
 
 fn permitted(selected: &Selected, actions: &[Operation]) -> bool {
     matches!(selected.plugin.as_str(), PLUGIN | BACKUP)
-        && ROUTES
-            .iter()
-            .any(|(c, op)| c.contract == selected.contract && actions.contains(op))
+        && ROUTES.iter().any(|(c, op)| {
+            c.contract == selected.contract && op.satisfied(|a| actions.contains(&a))
+        })
 }
 
 // Immutable compute scope. Data provider lifetimes remain in the workspace.
@@ -138,7 +138,8 @@ impl Api {
             .map(|description| {
                 let c = description.contract;
                 let op = ROUTES.iter().find(|(key, _)| key.contract == c).unwrap().1;
-                json!({"description":description,"permission":op,"effect":"read-only",
+                let sets=crate::permission_sets(&crate::Rights::from([op]),actions);
+                json!({"description":description,"permission":op,"permission_sets":sets,"effect":"read-only",
                 "request":{"method":"GET","path":format!("/invoke/{}/{}/{}",c.name,c.version,run),
                            "headers":{"X-Nexus-Generation":generation}}})
             })
@@ -209,7 +210,7 @@ fn compute_priority_preserves_operation_permissions() {
                 )
             };
             assert!(bind(&[]).is_err());
-            let binding = bind(&[op]).unwrap();
+            let binding = bind(&[op, Operation::ReadCounts]).unwrap();
             assert_eq!(binding.selected().next().unwrap().plugin, expected);
         }
     }

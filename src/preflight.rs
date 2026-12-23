@@ -202,6 +202,8 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
 // Kept server-side only. Public request pins cannot identify an unversioned
 // policy edit or distinguish two instances registered under the same name.
 pub struct ApprovedCall {
+    required: crate::Rights,
+    actions: Vec<crate::Operation>,
     bound: workspace::BoundRun,
     grant: Option<crate::Grant>,
     contracts: std::sync::Arc<crate::contracts::Api>,
@@ -260,20 +262,22 @@ async fn resolve(
         let actions = permitted(&bound.run, owner, policy.as_ref());
         let grant = policy.as_ref().and_then(|p| p.get(&run.id));
         let generation = generation_token(grant);
-        let published = if let Some(id) = name.strip_prefix("composition.") {
+        let (published, required) = if let Some(id) = name.strip_prefix("composition.") {
             let recipe = workspace
                 .recipes
                 .get(id)
                 .filter(|r| r.allowed(&actions) && *version == "1")
                 .ok_or(denied)?;
             workspace::Runtime::validate_recipe(&scope, recipe)?;
-            recipe.contract(&run.id, &generation)
+            (recipe.contract(&run.id, &generation), recipe.permissions())
         } else {
-            contracts
+            let op = crate::contracts::operation(name, version).ok_or(denied)?;
+            let entry = contracts
                 .discover(&run.id, &generation, &actions, true)
                 .into_iter()
                 .find(|v| v["request"]["path"] == call.path)
-                .ok_or(denied)?
+                .ok_or(denied)?;
+            (entry, crate::Rights::from([op]))
         };
         if published["request"]["headers"] != json!(call.headers) {
             return Err((StatusCode::CONFLICT, "stale_response"));
@@ -284,6 +288,8 @@ async fn resolve(
             }
         } else {
             leases.push(ApprovedCall {
+                required,
+                actions,
                 bound,
                 grant: grant.cloned(),
                 contracts: contracts.clone(),
@@ -312,6 +318,20 @@ struct Checked {
 }
 
 impl Checked {
+    fn permission_sets_by_run(&self) -> std::collections::BTreeMap<&str, Vec<crate::Rights>> {
+        let mut groups = std::collections::BTreeMap::new();
+        for call in &self.leases {
+            let (required, _) = groups
+                .entry(call.bound.run.id.as_str())
+                .or_insert_with(|| (crate::Rights::new(), &call.actions));
+            required.extend(&call.required);
+        }
+        groups
+            .into_iter()
+            .map(|(id, (required, actions))| (id, crate::permission_sets(&required, actions)))
+            .collect()
+    }
+
     async fn current(&self, server: &Server) -> Result<(), Error> {
         let (calls, _) = resolve(
             server,
@@ -441,6 +461,7 @@ pub async fn inspect(
             |pending| {
                 json!({
                     "id":id,"caller":pending.plan.caller,"calls":pending.plan.calls,
+                    "permission_sets_by_run":pending.plan.permission_sets_by_run(),
                     "confirmation":pending.confirmation,"approved":pending.approved
                 })
             },

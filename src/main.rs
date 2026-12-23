@@ -86,9 +86,55 @@ enum Permissions {
     Only(Vec<Operation>),
 }
 
+impl Operation {
+    // Each alternative supplies the additional operation required by this action.
+    fn prerequisites(self) -> &'static [Operation] {
+        use Operation::*;
+        match self {
+            Progress => &[ReadCounts, ResearchStatus],
+            ResearchQueueStatus => &[ResearchStatus],
+            ResearchStatus | ReadCounts | ResearchWindow => &[],
+        }
+    }
+
+    fn satisfied(self, available: impl Fn(Operation) -> bool) -> bool {
+        let choices = self.prerequisites();
+        available(self) && (choices.is_empty() || choices.iter().copied().any(available))
+    }
+}
+
+type Rights = std::collections::BTreeSet<Operation>;
+
+// Only include alternatives actually granted on this run. An explicit source
+// step in a recipe already satisfies the summary's prerequisite.
+fn permission_sets(required: &Rights, actions: &[Operation]) -> Vec<Rights> {
+    if !required
+        .iter()
+        .all(|op| op.satisfied(|a| actions.contains(&a)))
+    {
+        return vec![];
+    }
+    let mut sets = vec![required.clone()];
+    for op in required {
+        let mut next = Vec::new();
+        for set in sets {
+            if op.satisfied(|a| set.contains(&a)) {
+                next.push(set);
+            } else {
+                for choice in op.prerequisites().iter().filter(|a| actions.contains(a)) {
+                    let mut expanded = set.clone();
+                    expanded.insert(*choice);
+                    next.push(expanded);
+                }
+            }
+        }
+        sets = next;
+    }
+    sets
+}
+
 impl Permissions {
     fn actions(&self, run: &Run) -> Vec<Operation> {
-        use Operation::*;
         // A grant cannot supply a prerequisite the provider does not implement.
         let available = |op| {
             run.supports(op)
@@ -98,14 +144,7 @@ impl Permissions {
                 }
         };
         run.supported()
-            .filter(|&op| {
-                available(op)
-                    && match op {
-                        Progress => available(ReadCounts) || available(ResearchStatus),
-                        ResearchQueueStatus => available(ResearchStatus),
-                        ResearchStatus | ReadCounts | ResearchWindow => true,
-                    }
-            })
+            .filter(|op| op.satisfied(available))
             .collect()
     }
 }
