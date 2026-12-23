@@ -120,19 +120,21 @@ pub fn status(monitor: &Option<Monitor>) -> Health {
     }
 }
 
-pub fn providers(
+pub fn watch_config(
+    label: &'static str,
+    apply: fn(&Runtime, &[u8]) -> io::Result<bool>,
     path: PathBuf,
     runtime: Arc<Runtime>,
 ) -> io::Result<(Monitor, tokio::task::JoinHandle<()>)> {
     let mut previous = read(&path)?;
-    runtime.configure_providers(&previous)?;
+    apply(&runtime, &previous)?;
     let (tx, rx) = tokio::sync::watch::channel(Health::Healthy);
-    let task = tokio::spawn(poll("provider", tx, move || {
+    let task = tokio::spawn(poll(label, tx, move || {
         let bytes = read(&path)?;
         if previous == bytes {
             return Ok(false);
         }
-        let changed = runtime.configure_providers(&bytes)?;
+        let changed = apply(&runtime, &bytes)?;
         previous = bytes;
         Ok(changed)
     }));

@@ -24,6 +24,7 @@ use tokio::net::TcpListener;
 struct Server {
     plans: Option<std::sync::Arc<preflight::Plans>>,
     reload: Option<reload::Monitor>,
+    primary_reload: Option<reload::Monitor>,
     provider_reload: Option<reload::Monitor>,
     runtime: std::sync::Arc<workspace::Runtime>,
     registry: std::sync::Arc<identity::Registry>,
@@ -214,7 +215,9 @@ async fn diagnostics(State(server): State<Server>, headers: HeaderMap, uri: Uri)
         Json(serde_json::json!({
             "services": server.runtime.diagnostics()?,
             "composition_reload": reload::status(&server.reload),
-            "provider_reload": reload::status(&server.provider_reload)
+            "provider_reload": reload::status(&server.provider_reload),
+            "primary_reload":reload::status(&server.primary_reload),
+            "primary_enabled":server.runtime.contracts()?.primary
         })),
     ))
 }
@@ -229,6 +232,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     let workspace = server.runtime.acquire()?;
     let policy = grants(&server).await?;
     let current = server.runtime.validate(&workspace)?;
+    let contracts = server.runtime.contracts()?;
     let mut contracts_by_run = std::collections::BTreeMap::new();
     let mut generations = std::collections::BTreeMap::new();
     let mut by_run = std::collections::BTreeMap::new();
@@ -246,7 +250,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
         }
         let rule = policy.as_ref().and_then(|rules| rules.get(&run.id));
         let generation = generation_token(rule);
-        let mut published = server.runtime.contracts.discover(
+        let mut published = contracts.discover(
             &run.id,
             &generation,
             &actions,
@@ -335,6 +339,14 @@ async fn invoke(server: Server, owner: bool, headers: HeaderMap, uri: Uri) -> Re
         ["", "invoke", name, "1", _] => name.strip_prefix("composition."),
         _ => None,
     };
+    let contracts = server.runtime.contracts()?;
+    let check_compute = || {
+        if name.is_none() && matches!(operation, Operation::Progress | Operation::ReadCounts) {
+            server.runtime.validate_contracts(&contracts)
+        } else {
+            Ok(())
+        }
+    };
     let query = server.runtime.query(name)?;
     let entry = query
         .runs()
@@ -378,14 +390,12 @@ async fn invoke(server: Server, owner: bool, headers: HeaderMap, uri: Uri) -> Re
     {
         let current = server.runtime.validate_query(&query)?;
         active.validate(&current)?;
+        check_compute()?;
     }
     let result = entry
         .execute(&dir, operation, index, |reading| match recipe {
             Some(definition) => composition::apply(Some(definition), reading, false),
-            None => server
-                .runtime
-                .contracts
-                .invoke(operation, &actions, reading),
+            None => contracts.invoke(operation, &actions, reading),
         })
         .await;
     let identity_result = binding.verify().await;
@@ -395,6 +405,7 @@ async fn invoke(server: Server, owner: bool, headers: HeaderMap, uri: Uri) -> Re
     }
     let current = server.runtime.validate_query(&query)?;
     active.validate(&current)?;
+    check_compute()?;
     identity_result?;
     let plan = result?;
     server.registry.bind(run, binding)?;
@@ -472,7 +483,25 @@ async fn main() -> std::io::Result<()> {
     let (health, receive) = tokio::sync::watch::channel(reload::Health::Healthy);
     let runtime = std::sync::Arc::new(workspace::Runtime::new(runs, recipes)?);
     let (provider_reload, provider_task) = env::var_os("NEXUS_ENABLED_PROVIDERS")
-        .map(|path| reload::providers(path.into(), runtime.clone()))
+        .map(|path| {
+            reload::watch_config(
+                "provider",
+                workspace::Runtime::configure_providers,
+                path.into(),
+                runtime.clone(),
+            )
+        })
+        .transpose()?
+        .unzip();
+    let (primary_reload, primary_task) = env::var_os("NEXUS_PRIMARY_ENABLED")
+        .map(|path| {
+            reload::watch_config(
+                "primary",
+                workspace::Runtime::configure_primary,
+                path.into(),
+                runtime.clone(),
+            )
+        })
         .transpose()?
         .unzip();
     let planner = env::var_os("NEXUS_PLANNER").map(|_| session("NEXUS_PLANNER"));
@@ -484,6 +513,7 @@ async fn main() -> std::io::Result<()> {
         plans: env::var_os("NEXUS_APPROVER").map(|_| {
             std::sync::Arc::new(preflight::Plans::new(session("NEXUS_APPROVER"), planner))
         }),
+        primary_reload,
         provider_reload,
         reload: watcher.as_ref().map(|_| receive),
         runtime: runtime.clone(),
@@ -535,7 +565,7 @@ async fn main() -> std::io::Result<()> {
     let task = watcher.map(|watcher| tokio::spawn(watcher.run(runtime, health)));
     println!("http://{}", listener.local_addr()?);
     let result = axum::serve(listener, app).await;
-    for task in task.into_iter().chain(provider_task) {
+    for task in task.into_iter().chain(provider_task).chain(primary_task) {
         task.abort();
     }
     result

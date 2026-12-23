@@ -10,6 +10,7 @@ use wex_nexus::{
     runtime::Scope,
 };
 
+const BACKUP: &str = "direct";
 const DOMAIN: &str = "progress";
 const PLUGIN: &str = "population";
 const ROUTES: [(Description, Operation); 2] = [
@@ -51,7 +52,7 @@ pub fn operation(name: &str, version: &str) -> Option<Operation> {
 }
 
 fn permitted(selected: &Selected, actions: &[Operation]) -> bool {
-    selected.plugin == PLUGIN
+    matches!(selected.plugin.as_str(), PLUGIN | BACKUP)
         && ROUTES
             .iter()
             .any(|(c, op)| c.contract == selected.contract && actions.contains(op))
@@ -59,41 +60,69 @@ fn permitted(selected: &Selected, actions: &[Operation]) -> bool {
 
 // Immutable compute scope. Data provider lifetimes remain in the workspace.
 pub struct Api {
+    pub primary: bool,
     catalog: Catalog,
     scope: Scope,
 }
 
 impl Api {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(primary: bool) -> io::Result<Self> {
         let mut scope = Scope::default();
+        if primary {
+            scope
+                .register(PLUGIN, &[], |_| {
+                    let mut plugin = Plugin::default();
+                    for (description, op) in ROUTES {
+                        plugin
+                            .offer(
+                                description.contract,
+                                Boundary::LocalPure,
+                                move |reading: Reading| {
+                                    composition::apply(None, reading, op == Operation::ReadCounts)
+                                        .map_err(|_| wex_nexus::capability::Error::Execution)
+                                },
+                            )
+                            .map_err(|_| "invalid transform")?;
+                    }
+                    Ok(plugin)
+                })
+                .map_err(|_| io::Error::other("transform registration failed"))?;
+            if scope.acquire(PLUGIN).is_none() {
+                return Err(io::Error::other("transform startup failed"));
+            }
+        }
         scope
-            .register(PLUGIN, &[], |_| {
+            .register(BACKUP, &[], |_| {
                 let mut plugin = Plugin::default();
                 for (description, op) in ROUTES {
                     plugin
                         .offer(
                             description.contract,
                             Boundary::LocalPure,
-                            move |reading: Reading| {
-                                composition::apply(None, reading, op == Operation::ReadCounts)
-                                    .map_err(|_| wex_nexus::capability::Error::Execution)
-                            },
+                            move |reading: Reading| direct(reading, op),
                         )
-                        .map_err(|_| "invalid transform")?;
+                        .map_err(|_| "invalid direct transform")?;
                 }
                 Ok(plugin)
             })
-            .map_err(|_| io::Error::other("transform registration failed"))?;
-        if scope.acquire(PLUGIN).is_none() {
-            return Err(io::Error::other("transform startup failed"));
+            .map_err(|_| io::Error::other("backup registration failed"))?;
+        if scope.acquire(BACKUP).is_none() {
+            return Err(io::Error::other("backup startup failed"));
         }
         let mut catalog = Catalog::default();
         for (description, _) in ROUTES {
             catalog
-                .publish::<Reading, Value>(description, Selection::Fixed(PLUGIN.into()))
+                .publish::<Reading, Value>(
+                    description,
+                    Selection::Priority(vec![PLUGIN.into(), BACKUP.into()]),
+                )
                 .map_err(|_| io::Error::other("contract publication failed"))?;
         }
-        Ok(Self { catalog, scope })
+        Ok(Self {
+            primary,
+            catalog,
+            scope,
+        })
     }
 
     pub fn discover(
@@ -137,5 +166,41 @@ impl Api {
         bound
             .call(&self.scope, &permit, reading)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_counts"))
+    }
+}
+
+// The fallback consumes the same authorized reading without using the recipe engine.
+fn direct(r: Reading, op: Operation) -> Result<Value, wex_nexus::capability::Error> {
+    let mut value = json!({
+        "source": r.source, "scope": r.scope,
+        "read_at_ms": r.read_at_ms, "finished": r.finished
+    });
+    if op == Operation::ReadCounts {
+        value["counts"] = json!(r.counts);
+    } else {
+        let summary = r
+            .counts
+            .summarize()
+            .ok_or(wex_nexus::capability::Error::Execution)?;
+        value["summary"] = json!(summary);
+    }
+    Ok(value)
+}
+
+#[test]
+fn compute_priority_preserves_operation_permissions() {
+    for (primary, expected) in [(true, PLUGIN), (false, BACKUP)] {
+        let api = Api::new(primary).unwrap();
+        for (description, op) in ROUTES {
+            let bind = |actions: &[Operation]| {
+                api.catalog
+                    .bind::<Reading, Value>(description.contract, &api.scope, &|s| {
+                        permitted(s, actions)
+                    })
+            };
+            assert!(bind(&[]).is_err());
+            let binding = bind(&[op]).unwrap();
+            assert_eq!(binding.selected().next().unwrap().plugin, expected);
+        }
     }
 }

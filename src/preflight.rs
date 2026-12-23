@@ -96,10 +96,20 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
         return Err(invalid);
     }
     let workspace = server.runtime.acquire()?;
-    let (review, leases) = resolve(server, caller.owner(), &proposal, &workspace, &[]).await?;
+    let contracts = server.runtime.contracts()?;
+    let (review, leases) = resolve(
+        server,
+        caller.owner(),
+        &proposal,
+        &workspace,
+        &[],
+        &contracts,
+    )
+    .await?;
 
     Ok(Checked {
         caller,
+        contracts,
         proposal,
         calls: review,
         workspace,
@@ -113,6 +123,7 @@ async fn resolve(
     proposal: &Proposal,
     workspace: &workspace::Discovery,
     previous: &[workspace::BoundRun],
+    contracts: &std::sync::Arc<crate::contracts::Api>,
 ) -> Result<(Vec<Value>, Vec<workspace::BoundRun>), Error> {
     let mut leases = Vec::new();
     let policy = grants(server).await?;
@@ -148,9 +159,8 @@ async fn resolve(
                 .ok_or(denied)?;
             recipe.contract(&run.id, &generation)
         } else {
-            server
-                .runtime
-                .contracts
+            server.runtime.validate_contracts(contracts)?;
+            contracts
                 .discover(&run.id, &generation, &actions, true)
                 .into_iter()
                 .find(|v| v["request"]["path"] == call.path)
@@ -174,6 +184,7 @@ fn response(value: Value) -> ([(header::HeaderName, &'static str); 1], Json<Valu
 }
 
 struct Checked {
+    contracts: std::sync::Arc<crate::contracts::Api>,
     caller: Caller,
     proposal: Proposal,
     calls: Vec<Value>,
@@ -189,6 +200,7 @@ impl Checked {
             &self.proposal,
             &self.workspace,
             &self.leases,
+            &self.contracts,
         )
         .await?;
         if calls != self.calls {

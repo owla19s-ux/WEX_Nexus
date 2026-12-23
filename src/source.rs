@@ -314,7 +314,7 @@ async fn registration_controls_discovery_and_dispatch() {
     };
     let actions = crate::permitted(&run, false, None);
     assert!(actions == [Operation::Progress, Operation::ReadCounts]);
-    let api = crate::contracts::Api::new().unwrap();
+    let api = crate::contracts::Api::new(true).unwrap();
     for op in actions.iter().copied() {
         let output = run
             .execute(&run.directory, op, None, |reading| {

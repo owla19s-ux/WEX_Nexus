@@ -23,7 +23,7 @@ def directory_id(path):
 
 
 @contextmanager
-def service(root, runtime=None, access=None, compositions=None, runs=None, reload=False, providers=None, approval=False):
+def service(root, runtime=None, access=None, compositions=None, runs=None, reload=False, providers=None, approval=False, primary=None):
     env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(root))
     env.pop("NEXUS_SP_BIN", None)
     env.pop("NEXUS_ACCESS", None)
@@ -36,6 +36,9 @@ def service(root, runtime=None, access=None, compositions=None, runs=None, reloa
     if approval:
         env["NEXUS_PLANNER"] = PLANNER
         env["NEXUS_APPROVER"] = APPROVER
+    env.pop("NEXUS_PRIMARY_ENABLED", None)
+    if primary:
+        env["NEXUS_PRIMARY_ENABLED"] = str(primary)
     if providers:
         env["NEXUS_ENABLED_PROVIDERS"] = str(providers)
     if reload:
@@ -96,10 +99,54 @@ class ReadOnly(unittest.TestCase):
             ready = dict(state="ready", needs=[], missing=[])
             self.assertEqual(self.query(client, path, OWNER), {
                 "composition_reload": "disabled",
-                "provider_reload": "disabled",
+                "provider_reload": "disabled", "primary_enabled": True, "primary_reload": "disabled",
                 "services": {"runs": ready, "recipes": ready, "provider/fixture": ready,
                              "workspace": dict(ready, needs=["runs", "recipes"])},
             })
+
+    def test_compute_failover(self):
+        config = self.root / "primary.json"
+        config.write_text("true")
+        with service(self.root, approval=True, primary=config) as address:
+            client = self.client(address)
+            def switch(raw, enabled, health="healthy"):
+                config.write_text(raw)
+                deadline = time.monotonic() + 4
+                while True:
+                    report = self.query(client, "/runtime/services", OWNER)
+                    if (report["primary_enabled"], report["primary_reload"]) == (enabled, health):
+                        return
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.04)
+
+            def snapshot():
+                items = self.query(client, "/capabilities/advanced", VIEWER)["contracts_by_run"]["run-01"]
+                calls = [item["request"] for item in items]
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(self.preflight(client, calls)["calls"], items)
+                results = []
+                for call in calls:
+                    value = self.query(client, call["path"], VIEWER)
+                    value["status"].pop("read_at_ms")
+                    results.append(value)
+                    self.query(client, call["path"].replace("run-01", "run-02"), VIEWER, 403)
+                return calls, results
+
+            calls, expected = snapshot()
+            receipt = self.preflight(client, calls, path="/plans/prepare")
+            base = "/plans/" + receipt["id"]
+            review = self.query(client, base + "/review", APPROVER)
+            client.request("POST", base + "/approve", headers={
+                "Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": review["confirmation"]})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            switch("false", False)
+            self.assertEqual(snapshot(), (calls, expected))
+            switch("{}", False, "rejected")
+            self.assertEqual(snapshot(), (calls, expected))
+            switch("true", True)
+            self.query(client, base + "/execute", VIEWER, 409, "POST")
+            self.assertEqual(snapshot(), (calls, expected))
 
     def test_local_provider_selection(self):
         config = self.root / "providers.json"

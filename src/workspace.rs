@@ -70,7 +70,7 @@ impl BoundRun {
 
 pub struct Runtime {
     scope: RwLock<Scope>,
-    pub contracts: crate::contracts::Api,
+    contracts: RwLock<Arc<crate::contracts::Api>>,
 }
 
 impl Runtime {
@@ -108,8 +108,30 @@ impl Runtime {
         }
         Ok(Self {
             scope: RwLock::new(scope),
-            contracts: crate::contracts::Api::new()?,
+            contracts: RwLock::new(Arc::new(crate::contracts::Api::new(true)?)),
         })
+    }
+
+    pub fn contracts(&self) -> Result<Arc<crate::contracts::Api>, Error> {
+        Ok(self.contracts.read().map_err(|_| UNAVAILABLE)?.clone())
+    }
+    pub fn validate_contracts(&self, old: &Arc<crate::contracts::Api>) -> Result<(), Error> {
+        if !Arc::ptr_eq(old, &self.contracts()?) {
+            return Err((StatusCode::CONFLICT, "stale_response"));
+        }
+        Ok(())
+    }
+    pub fn configure_primary(&self, bytes: &[u8]) -> std::io::Result<bool> {
+        let primary: bool = serde_json::from_slice(bytes)?;
+        let mut active = self
+            .contracts
+            .write()
+            .map_err(|_| std::io::Error::other("contracts unavailable"))?;
+        if active.primary == primary {
+            return Ok(false);
+        }
+        *active = Arc::new(crate::contracts::Api::new(primary)?);
+        Ok(true)
     }
 
     pub fn configure_providers(&self, bytes: &[u8]) -> std::io::Result<bool> {
@@ -360,6 +382,7 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
         plans: None,
         reload: None,
         provider_reload: None,
+        primary_reload: None,
         runtime: Arc::new(Runtime::new(runs, catalog()).unwrap()),
         registry: Default::default(),
         access: None,
@@ -491,6 +514,7 @@ async fn provider_restart_isolated_by_service_instance() {
         plans: None,
         reload: None,
         provider_reload: None,
+        primary_reload: None,
         runtime: runtime.clone(),
         registry: Default::default(),
         access: None,

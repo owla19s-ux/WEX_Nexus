@@ -148,6 +148,12 @@ X-Nexus-Generation: static
 
 输入 PopulationReading 由服务端从指定运行读取，客户端不传文件路径或数据正文。结果格式与 `/progress`、`/read-counts` 对应。版本不存在返回 404，撤权返回 403，所传代次不匹配返回 409。目录不授予执行权限，也不保证数据源当前在线。
 
+### 进度计算实现的在线替代
+
+可将 `NEXUS_PRIMARY_ENABLED` 设为本机 JSON 文件路径，文件内容只能是布尔值。默认启用主实现。写入 `false` 并等待服务端加载后，新请求按契约优先级使用备用的直接计算实现。写回 `true` 恢复主实现。启动时无效配置会阻止启动，运行中无效配置保留上次有效值。OWNER 通过 `GET /runtime/services` 查看 `primary_reload` 和 `primary_enabled`。
+
+范围限于 `progress.summary` 和 `progress.counts` 及对应的普通读取路径。两种实现使用相同的已授权输入，切换不会改变数据目录、运行或权限。实际切换使相关在途读取和待执行方案失效，切回后也需重新申请。同值重写不换代。命名组合仍由配方执行，计算失败不会转交备用实现重跑。
+
 ### 组合契约和批量预检
 
 `GET /capabilities/all` 在 `contracts_by_run` 同时列出已授权的基础、进阶和命名组合能力。组合使用 `composition.<id>` 名称和版本 1。例如 `GET /invoke/composition.overview/1/run-01` 与原有组合接口共用授权、执行和响应校验。调用时保留目录给出的代次和组合修订头。组合条目的 `permissions` 包含展开步骤所需的权限。
