@@ -1,6 +1,7 @@
 mod source;
 use source::Run;
 mod composition;
+mod contracts;
 mod identity;
 mod progress;
 mod reload;
@@ -218,6 +219,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     let workspace = server.runtime.acquire()?;
     let policy = grants(&server).await?;
     let current = server.runtime.validate(&workspace)?;
+    let mut contracts_by_run = std::collections::BTreeMap::new();
     let mut generations = std::collections::BTreeMap::new();
     let mut by_run = std::collections::BTreeMap::new();
     let mut recipes = std::collections::BTreeMap::new();
@@ -233,7 +235,17 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
             continue;
         }
         let rule = policy.as_ref().and_then(|rules| rules.get(&run.id));
-        generations.insert(&run.id, generation_token(rule));
+        let generation = generation_token(rule);
+        let published = server.runtime.contracts.discover(
+            &run.id,
+            &generation,
+            &actions,
+            uri.path() == "/capabilities/advanced",
+        );
+        if !published.is_empty() {
+            contracts_by_run.insert(&run.id, published);
+        }
+        generations.insert(&run.id, generation);
         let mut names = vec![];
         for (name, recipe) in workspace.recipes.as_deref().into_iter().flatten() {
             if recipe.allowed(&actions) {
@@ -252,6 +264,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
+            "contracts_by_run": contracts_by_run,
             "generation_by_run": generations,
             "runs": runs, "actions": actions, "actions_by_run": by_run,
             "compositions": recipes, "providers": providers,
@@ -280,6 +293,11 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
     let parts: Vec<_> = uri.path().split('/').collect();
     let unknown = (StatusCode::NOT_FOUND, "unknown_run");
     let (operation, index, reference) = match parts.as_slice() {
+        ["", "invoke", name, version, r] => (
+            contracts::operation(name, version).ok_or(unknown)?,
+            None,
+            *r,
+        ),
         ["", "compositions", _, r] => (Operation::Progress, None, *r),
         ["", "read-counts", r] => (Operation::ReadCounts, None, *r),
         ["", "progress", r] => (Operation::Progress, None, *r),
@@ -340,7 +358,15 @@ async fn status(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> R
         let current = server.runtime.validate_query(&query)?;
         active.validate(&current)?;
     }
-    let result = entry.execute(&dir, operation, index, recipe).await;
+    let result = entry
+        .execute(&dir, operation, index, |reading| match recipe {
+            Some(definition) => composition::apply(Some(definition), reading, false),
+            None => server
+                .runtime
+                .contracts
+                .invoke(operation, &actions, reading),
+        })
+        .await;
     let identity_result = binding.verify().await;
     // An upstream failure must not mask a revocation during the query.
     if initial != grant(&server, entry, owner, operation).await?.0 {
@@ -441,6 +467,8 @@ async fn main() -> std::io::Result<()> {
     let app = Router::new()
         .route("/runtime/services", get(diagnostics))
         .route("/capabilities", get(capabilities))
+        .route("/capabilities/advanced", get(capabilities))
+        .route("/invoke/{contract}/{version}/{run}", get(status))
         .route("/compositions/{name}/{run}", get(status))
         .route("/read-counts/{run}", get(status))
         .route("/progress/{run}", get(status))

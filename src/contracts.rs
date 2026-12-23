@@ -1,0 +1,141 @@
+//! HTTP projection of explicitly published, pure transforms over authorized readings.
+use crate::{composition, source::Reading, Error, Operation, StatusCode};
+use serde_json::{json, Value};
+use std::io;
+use wex_nexus::{
+    capability::{
+        catalog::{Catalog, Description, Level},
+        Boundary, Contract, Plugin, Selected, Selection,
+    },
+    runtime::Scope,
+};
+
+const DOMAIN: &str = "progress";
+const PLUGIN: &str = "population";
+const ROUTES: [(Description, Operation); 2] = [
+    (
+        Description {
+            contract: Contract {
+                name: "progress.summary",
+                version: 1,
+            },
+            domain: DOMAIN,
+            title: "查询整体进度",
+            input: "PopulationReading",
+            output: "ProgressSummary",
+            level: Level::Standard,
+        },
+        Operation::Progress,
+    ),
+    (
+        Description {
+            contract: Contract {
+                name: "progress.counts",
+                version: 1,
+            },
+            domain: DOMAIN,
+            title: "读取完整计数",
+            input: "PopulationReading",
+            output: "PopulationCounts",
+            level: Level::Advanced,
+        },
+        Operation::ReadCounts,
+    ),
+];
+
+pub fn operation(name: &str, version: &str) -> Option<Operation> {
+    ROUTES
+        .iter()
+        .find(|(c, _)| c.contract.name == name && c.contract.version.to_string() == version)
+        .map(|(_, op)| *op)
+}
+
+fn permitted(selected: &Selected, actions: &[Operation]) -> bool {
+    selected.plugin == PLUGIN
+        && ROUTES
+            .iter()
+            .any(|(c, op)| c.contract == selected.contract && actions.contains(op))
+}
+
+// Immutable compute scope. Data provider lifetimes remain in the workspace.
+pub struct Api {
+    catalog: Catalog,
+    scope: Scope,
+}
+
+impl Api {
+    pub fn new() -> io::Result<Self> {
+        let mut scope = Scope::default();
+        scope
+            .register(PLUGIN, &[], |_| {
+                let mut plugin = Plugin::default();
+                for (description, op) in ROUTES {
+                    plugin
+                        .offer(
+                            description.contract,
+                            Boundary::LocalPure,
+                            move |reading: Reading| {
+                                composition::apply(None, reading, op == Operation::ReadCounts)
+                                    .map_err(|_| wex_nexus::capability::Error::Execution)
+                            },
+                        )
+                        .map_err(|_| "invalid transform")?;
+                }
+                Ok(plugin)
+            })
+            .map_err(|_| io::Error::other("transform registration failed"))?;
+        if scope.acquire(PLUGIN).is_none() {
+            return Err(io::Error::other("transform startup failed"));
+        }
+        let mut catalog = Catalog::default();
+        for (description, _) in ROUTES {
+            catalog
+                .publish::<Reading, Value>(description, Selection::Fixed(PLUGIN.into()))
+                .map_err(|_| io::Error::other("contract publication failed"))?;
+        }
+        Ok(Self { catalog, scope })
+    }
+
+    pub fn discover(
+        &self,
+        run: &str,
+        generation: &str,
+        actions: &[Operation],
+        advanced: bool,
+    ) -> Vec<Value> {
+        self.catalog
+            .discover(&self.scope, &|s| permitted(s, actions), DOMAIN, advanced)
+            .into_iter()
+            .map(|description| {
+                let c = description.contract;
+                let op = ROUTES.iter().find(|(key, _)| key.contract == c).unwrap().1;
+                json!({"description":description,"permission":op,"effect":"read-only",
+                "request":{"method":"GET","path":format!("/invoke/{}/{}/{}",c.name,c.version,run),
+                           "headers":{"X-Nexus-Generation":generation}}})
+            })
+            .collect()
+    }
+
+    pub fn invoke(
+        &self,
+        op: Operation,
+        actions: &[Operation],
+        reading: Reading,
+    ) -> Result<Value, Error> {
+        let deny = (StatusCode::FORBIDDEN, "denied");
+        let contract = ROUTES
+            .iter()
+            .find(|(_, operation)| *operation == op)
+            .ok_or(deny)?
+            .0
+            .contract;
+        let permit = |s: &Selected| permitted(s, actions);
+        let bound = self
+            .catalog
+            .bind::<Reading, Value>(contract, &self.scope, &permit)
+            .map_err(|_| deny)?;
+        bound
+            .call(&self.scope, &permit, reading)
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_counts"))
+    }
+}

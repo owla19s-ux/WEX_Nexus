@@ -68,7 +68,10 @@ impl BoundRun {
     }
 }
 
-pub struct Runtime(RwLock<Scope>);
+pub struct Runtime {
+    scope: RwLock<Scope>,
+    pub contracts: crate::contracts::Api,
+}
 
 impl Runtime {
     pub fn new(runs: Vec<Run>, recipes: Catalog) -> std::io::Result<Self> {
@@ -103,7 +106,10 @@ impl Runtime {
         if scope.state("workspace") != Some(State::Ready) {
             return Err(std::io::Error::other("workspace startup failed"));
         }
-        Ok(Self(RwLock::new(scope)))
+        Ok(Self {
+            scope: RwLock::new(scope),
+            contracts: crate::contracts::Api::new()?,
+        })
     }
 
     pub fn configure_providers(&self, bytes: &[u8]) -> std::io::Result<bool> {
@@ -115,7 +121,7 @@ impl Runtime {
         let names: Vec<&str> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         let enabled: BTreeSet<_> = names.iter().copied().collect();
         let mut scope = self
-            .0
+            .scope
             .write()
             .map_err(|_| io::Error::other("workspace unavailable"))?;
         let runs = scope.acquire("runs").ok_or_else(invalid)?;
@@ -146,7 +152,7 @@ impl Runtime {
     }
 
     pub fn diagnostics(&self) -> Result<serde_json::Value, Error> {
-        let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let scope = self.scope.read().map_err(|_| UNAVAILABLE)?;
         let mut services = serde_json::Map::new();
         for (name, needs, state) in scope.services() {
             // Factory errors may contain private configuration.
@@ -166,7 +172,7 @@ impl Runtime {
     }
 
     pub fn acquire(&self) -> Result<Discovery, Error> {
-        let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let scope = self.scope.read().map_err(|_| UNAVAILABLE)?;
         if let Some(lease) = scope.acquire("workspace") {
             let workspace = lease.get::<Workspace>().ok_or(UNAVAILABLE)?;
             return Ok(Discovery {
@@ -189,7 +195,7 @@ impl Runtime {
     }
 
     pub fn publish(&self, mut catalog: Catalog) -> Result<bool, Error> {
-        let mut scope = self.0.write().map_err(|_| UNAVAILABLE)?;
+        let mut scope = self.scope.write().map_err(|_| UNAVAILABLE)?;
         let active = scope.acquire("recipes").ok_or(UNAVAILABLE)?;
         let current = active.get::<Arc<Catalog>>().ok_or(UNAVAILABLE)?;
         if current.as_ref() == &catalog {
@@ -211,13 +217,13 @@ impl Runtime {
     }
 
     pub fn bind(&self, registration: &Run) -> Result<BoundRun, Error> {
-        let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let scope = self.scope.read().map_err(|_| UNAVAILABLE)?;
         BoundRun::acquire(&scope, registration)
             .ok_or((StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable"))
     }
 
     pub fn query(&self, name: Option<&str>) -> Result<Query, Error> {
-        let scope = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let scope = self.scope.read().map_err(|_| UNAVAILABLE)?;
         let runs = scope.acquire("runs").ok_or(UNAVAILABLE)?;
         // Resolve against this snapshot, but surface lookup errors only after authorization.
         let recipe = name
@@ -236,7 +242,7 @@ impl Runtime {
     }
 
     pub fn validate_query(&self, query: &Query) -> Result<RwLockReadGuard<'_, Scope>, Error> {
-        let guard = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let guard = self.scope.read().map_err(|_| UNAVAILABLE)?;
         let stale = (StatusCode::CONFLICT, "stale_response");
         if !guard.current("runs", &query.runs) {
             return Err(stale);
@@ -256,7 +262,7 @@ impl Runtime {
 
     // Hold only during synchronous publication, never during upstream I/O.
     pub fn validate(&self, snapshot: &Discovery) -> Result<RwLockReadGuard<'_, Scope>, Error> {
-        let guard = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let guard = self.scope.read().map_err(|_| UNAVAILABLE)?;
         let current = match &snapshot.recipes {
             Some(_) => guard.current("workspace", &snapshot.lease),
             None => guard.current("runs", &snapshot.lease) && guard.acquire("recipes").is_none(),
@@ -274,7 +280,7 @@ fn workspace_tracks_catalog_lifetime() {
     let runtime = Runtime::new(vec![], catalog()).unwrap();
     let old = runtime.acquire().unwrap();
     runtime
-        .0
+        .scope
         .write()
         .unwrap()
         .update("recipes", move |_| Ok(Arc::new(catalog())))
@@ -285,7 +291,7 @@ fn workspace_tracks_catalog_lifetime() {
     ));
     let next = runtime.acquire().unwrap();
     assert!(runtime.validate(&next).is_ok());
-    runtime.0.write().unwrap().remove("recipes").unwrap();
+    runtime.scope.write().unwrap().remove("recipes").unwrap();
     let partial = runtime.acquire().unwrap();
     assert!(partial.recipes.is_none());
     assert!(runtime.validate(&partial).is_ok());
@@ -296,7 +302,7 @@ fn workspace_tracks_catalog_lifetime() {
         serde_json::json!(["recipes"])
     );
     runtime
-        .0
+        .scope
         .write()
         .unwrap()
         .register("broken", &[], |_| Err::<(), _>("private path".into()))
@@ -305,7 +311,7 @@ fn workspace_tracks_catalog_lifetime() {
     assert_eq!(report["broken"]["state"], "failed");
     assert!(!report.to_string().contains("private path"));
     runtime
-        .0
+        .scope
         .write()
         .unwrap()
         .register("recipes", &[], move |_| Ok(Arc::new(catalog())))
@@ -330,12 +336,12 @@ fn queries_follow_only_continuously_registered_dependencies() {
     assert!(runtime.publish(catalog()).unwrap());
     assert!(runtime.validate_query(&overview).is_err());
     assert!(runtime.validate_query(&brief).is_ok());
-    runtime.0.write().unwrap().remove("recipes").unwrap();
+    runtime.scope.write().unwrap().remove("recipes").unwrap();
     assert!(runtime.validate_query(&brief).is_err());
     assert!(runtime.query(Some("brief")).unwrap().recipe().is_err());
     assert!(runtime.query(None).is_ok());
     assert!(runtime.validate_query(&plain).is_ok());
-    runtime.0.write().unwrap().remove("runs").unwrap();
+    runtime.scope.write().unwrap().remove("runs").unwrap();
     assert!(runtime.validate_query(&plain).is_err());
 }
 
@@ -378,7 +384,13 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
     let before = discover().await.unwrap().1 .0;
     assert_eq!(before["runs"], serde_json::json!(["run-01"]));
     assert!(before["compositions"]["overview"].is_object());
-    server.runtime.0.write().unwrap().remove("recipes").unwrap();
+    server
+        .runtime
+        .scope
+        .write()
+        .unwrap()
+        .remove("recipes")
+        .unwrap();
     assert_eq!(
         call("/compositions/overview/run-02").await.err(),
         Some((StatusCode::FORBIDDEN, "denied"))
@@ -409,7 +421,7 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
     );
     server
         .runtime
-        .0
+        .scope
         .write()
         .unwrap()
         .register("recipes", &[], |_| Ok(Arc::new(catalog())))
@@ -424,7 +436,13 @@ async fn discovery_survives_catalog_outage_without_expanding_access() {
         before["compositions"]["overview"]["revision"]
     );
     assert!(call("/compositions/overview/run-01").await.is_ok());
-    server.runtime.0.write().unwrap().remove("runs").unwrap();
+    server
+        .runtime
+        .scope
+        .write()
+        .unwrap()
+        .remove("runs")
+        .unwrap();
     assert_eq!(discover().await.err(), Some(UNAVAILABLE));
 }
 
@@ -436,7 +454,7 @@ fn rejected_catalog_keeps_discovery_and_inflight_recipe_current() {
     )
     .unwrap();
     runtime
-        .0
+        .scope
         .write()
         .unwrap()
         .register("reader", &["workspace"], |deps| {
@@ -452,7 +470,7 @@ fn rejected_catalog_keeps_discovery_and_inflight_recipe_current() {
     assert!(runtime.validate(&discovery).is_ok());
     assert!(runtime.validate_query(&request).is_ok());
     assert_eq!(runtime.diagnostics().unwrap()["reader"]["state"], "ready");
-    runtime.0.write().unwrap().remove("reader").unwrap();
+    runtime.scope.write().unwrap().remove("reader").unwrap();
     assert_eq!(runtime.publish(Catalog::new()), Ok(true));
     assert!(runtime.validate(&discovery).is_err());
     assert!(runtime.validate_query(&request).is_err());
@@ -505,7 +523,7 @@ async fn provider_restart_isolated_by_service_instance() {
     let counts = runtime.bind(&snapshot.runs[2]).unwrap();
     let before = discover().await.unwrap().1 .0;
     let key = provider_key("fixture");
-    runtime.0.write().unwrap().remove(&key).unwrap();
+    runtime.scope.write().unwrap().remove(&key).unwrap();
     let partial = discover().await.unwrap().1 .0;
     assert_eq!(partial["runs"], serde_json::json!(["run-03"]));
     assert_eq!(partial["providers"], serde_json::json!({"run-03":"counts"}));
@@ -520,13 +538,13 @@ async fn provider_restart_isolated_by_service_instance() {
     );
     let adapter = old.run.provider.clone();
     runtime
-        .0
+        .scope
         .write()
         .unwrap()
         .register(&key, &[], move |_| Ok(adapter.clone()))
         .unwrap();
     {
-        let current = runtime.0.read().unwrap();
+        let current = runtime.scope.read().unwrap();
         assert_eq!(
             old.validate(&current),
             Err((StatusCode::CONFLICT, "stale_response"))

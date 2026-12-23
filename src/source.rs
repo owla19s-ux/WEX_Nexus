@@ -209,13 +209,13 @@ impl Run {
         dir: &Path,
         operation: Operation,
         index: Option<u64>,
-        recipe: Option<&crate::composition::Recipe>,
+        transform: impl FnOnce(Reading) -> Result<Value, Error>,
     ) -> Result<Value, Error> {
         let unsupported = (StatusCode::NOT_FOUND, "unknown_run");
         match self.provider.handlers.get(&operation).ok_or(unsupported)? {
             Handler::Progress(reader) | Handler::ReadCounts(reader) => {
                 let reading = self.read_counts(dir, reader).await?;
-                crate::composition::apply(recipe, reading, operation == Operation::ReadCounts)
+                transform(reading)
             }
             Handler::Status(plan) => plan.status(dir, &self.source).await,
             Handler::Queue(binary) => sp::query(binary, dir, &self.source, sp::Action::Queue).await,
@@ -314,8 +314,14 @@ async fn registration_controls_discovery_and_dispatch() {
     };
     let actions = crate::permitted(&run, false, None);
     assert!(actions == [Operation::Progress, Operation::ReadCounts]);
-    for op in actions {
-        let output = run.execute(&run.directory, op, None, None).await.unwrap();
+    let api = crate::contracts::Api::new().unwrap();
+    for op in actions.iter().copied() {
+        let output = run
+            .execute(&run.directory, op, None, |reading| {
+                api.invoke(op, &actions, reading)
+            })
+            .await
+            .unwrap();
         assert_eq!(output["source"], "tasks");
         assert!(output[if op == Operation::Progress {
             "summary"
@@ -331,7 +337,10 @@ async fn registration_controls_discovery_and_dispatch() {
     ] {
         assert!(!run.supports(op));
         assert_eq!(
-            run.execute(&run.directory, op, None, None).await.err(),
+            run.execute(&run.directory, op, None, |reading| api
+                .invoke(op, &actions, reading))
+                .await
+                .err(),
             Some((StatusCode::NOT_FOUND, "unknown_run"))
         );
     }

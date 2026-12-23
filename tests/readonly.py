@@ -148,6 +148,54 @@ class ReadOnly(unittest.TestCase):
             expect("healthy")
             self.query(client, "/compositions/overview/run-01", OWNER, 404)
 
+    def test_discover_and_invoke_published_contracts(self):
+        access = self.root / "access.json"
+        rule = dict(generation=13, viewer=True, owner=True)
+        access.write_text(json.dumps({"run-01": rule, "run-02": rule}))
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            def discover(path):
+                return self.query(client, path, VIEWER)["contracts_by_run"]
+
+            standard = discover("/capabilities")
+            self.assertEqual(list(standard), ["run-01"])
+            self.assertEqual(len(standard["run-01"]), 1)
+            summary = standard["run-01"][0]
+            self.assertEqual(summary["description"]["contract"], dict(name="progress.summary", version=1))
+            advanced = discover("/capabilities/advanced")["run-01"]
+            self.assertEqual(len(advanced), 2)
+            for item in advanced:
+                request = item["request"]
+                self.assertEqual(request["headers"], {"X-Nexus-Generation": "13"})
+                self.assertEqual(item["effect"], "read-only")
+                self.assertNotIn("population", json.dumps(item))
+                client.request(request["method"], request["path"], headers={
+                    **request["headers"], "Authorization": f"Bearer {VIEWER}"})
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                result = json.loads(response.read())
+                legacy = self.query(client, "/" + item["permission"] + "/run-01", VIEWER)
+                for value in (result, legacy):
+                    value["status"].pop("read_at_ms")
+                self.assertEqual(result, legacy)
+
+            path = summary["request"]["path"]
+            self.query(client, path, None, 401)
+            self.query(client, path.replace("run-01", "run-02"), VIEWER, 403)
+            self.query(client, path.replace("/1/", "/2/"), VIEWER, 404)
+            self.query(client, path, OWNER, 405, "POST")
+            rule.update(generation=14)
+            access.write_text(json.dumps({"run-01": rule}))
+            client.request("GET", path, headers={**summary["request"]["headers"],
+                           "Authorization": f"Bearer {VIEWER}"})
+            response = client.getresponse()
+            self.assertEqual(response.status, 409, response.read())
+            rule.update(viewer=["read-counts"])
+            access.write_text(json.dumps({"run-01": rule}))
+            self.assertEqual(discover("/capabilities"), {})
+            self.assertEqual(discover("/capabilities/advanced")["run-01"][0]["permission"], "read-counts")
+            self.query(client, path, VIEWER, 403)
+
     def test_steps_follow_permissions(self):
         access = self.root / "access.json"
         rule = dict(generation=1, viewer=["progress", "read-counts"], owner=True)
