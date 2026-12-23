@@ -370,9 +370,11 @@ pub async fn execute(
                 call.path.parse().map_err(|_| STALE)?,
             )
             .await?;
+            // A different run or provider may have changed during this read.
+            // Recheck before dispatching another call or releasing the last result.
+            plan.current(&server).await?;
             results.push(result);
         }
-        plan.current(&server).await?;
         if Instant::now() >= pending.expires {
             return Err(STALE);
         }

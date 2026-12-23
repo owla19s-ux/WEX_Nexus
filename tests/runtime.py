@@ -381,7 +381,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
         self.register()
         binary = self.root / "stub"
         binary.write_text("""#!/bin/sh
-touch "$1/started"
+echo invoked >> "$1/started"
 while [ ! -f "$1/release" ]; do sleep 0.02; done
 echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
 """)
@@ -395,7 +395,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             catalog = self.query(client, "/capabilities/all", api.OWNER)["contracts_by_run"]
             calls = [next(i["request"] for i in catalog[run]
                           if i["description"]["contract"]["name"] == "progress.summary")
-                     for run in ("run-01", "run-02")]
+                     for run in ("run-01", "run-02", "run-02")]
             receipt = self.preflight(client, calls, token=api.OWNER, path="/plans/prepare")
             base = "/plans/" + receipt["id"]
             review = self.query(client, base + "/review", api.APPROVER)
@@ -419,6 +419,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             response = pending.getresponse()
             self.assertEqual(response.status, 403)
             self.assertEqual(response.read(), b"unavailable_call")
+            self.assertEqual((self.root / "b/started").read_text().splitlines(), ["invoked"])
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_late_response(self):
