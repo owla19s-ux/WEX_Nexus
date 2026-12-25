@@ -617,6 +617,7 @@ pub async fn inspect(
                 json!({
                     "id":id,"caller":pending.plan.caller,"calls":pending.plan.calls,
                     "permission_sets_by_run":pending.plan.permission_sets_by_run(),
+                    "expires_in_seconds":pending.expires.saturating_duration_since(Instant::now()).as_secs(),
                     "confirmation":pending.confirmation,"approved":pending.approved
                 })
             },
@@ -824,7 +825,24 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
             json!({"calls":[call["request"]]}).to_string(),
         ))
         .unwrap();
-    let (_, Json(receipt)) = prepare(State(server), req).await.unwrap();
+    let (_, Json(receipt)) = prepare(State(server.clone()), req).await.unwrap();
+    let id = receipt["id"].as_str().unwrap().to_owned();
+    let review = || {
+        inspect(
+            State(server.clone()),
+            Path(id.clone()),
+            Request::get(format!("/plans/{id}/review"))
+                .header(header::AUTHORIZATION, "Bearer reviewer")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+    };
+    let (_, Json(initial)) = review().await.unwrap();
+    assert_eq!(initial["expires_in_seconds"], TTL.as_secs());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let (_, Json(later)) = review().await.unwrap();
+    assert_eq!(later["expires_in_seconds"], TTL.as_secs() - 10);
+    assert_eq!(later["confirmation"], initial["confirmation"]);
     let (compute, recipe) = {
         let entries = plans.pending.lock().unwrap();
         let pending = &entries[receipt["id"].as_str().unwrap()];
@@ -836,7 +854,7 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
     runtime.configure_primary(b"false").unwrap();
     runtime.publish(Default::default()).unwrap();
     tokio::task::yield_now().await;
-    tokio::time::advance(TTL - Duration::from_secs(1)).await;
+    tokio::time::advance(TTL - Duration::from_secs(11)).await;
     tokio::task::yield_now().await;
     assert!(compute.upgrade().is_some() && recipe.upgrade().is_some());
     tokio::time::advance(Duration::from_secs(2)).await;

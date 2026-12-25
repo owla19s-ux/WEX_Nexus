@@ -211,7 +211,7 @@ X-Nexus-Binding: <binding-from-catalog>
 仅 APPROVER 可请求 `GET /plans/pending`。响应的 `pending` 数组按到期时间升序列出尚未批准的申请，每项仅含 `id`、`caller`、调用次数 `call_count` 和向下取整的剩余秒数 `expires_in_seconds`。列表不会提供确认值、读取业务数据或延长有效期。列表过滤已失效的授权和依赖，授权文件不可读时返回 503 并保留申请。列表只是快照，逐项审核仍需调用 review。
 
 1. 申请方按上面的预检格式向 `POST /plans/prepare` 提交方案，得到随机 `id`。审批端可直接查阅待审列表，也可接收申请方提供的 id。
-2. 审批端用 APPROVER 作为 Bearer 凭证请求 `GET /plans/{id}/review`。向用户展示服务端保存的申请身份、运行、能力、权限、顺序和重复次数。不要仅展示申请方提供的摘要。
+2. 审批端用 APPROVER 作为 Bearer 凭证请求 `GET /plans/{id}/review`。向用户展示服务端保存的申请身份、运行、能力、权限、顺序和重复次数。审核响应中的 `expires_in_seconds` 是当前剩余秒数，反复审核不会续期。不要仅展示申请方提供的摘要。
 3. 用户同意后，审批端用同一审批凭证向 `POST /plans/{id}/approve` 发送空正文，在 `X-Nexus-Confirmation` 头携带审核响应的 `confirmation`。拒绝或撤回尚未执行的批准用 `POST /plans/{id}/reject`。审批凭证和确认值都不交给申请方。服务端验证凭证，用户交互由可信审批端负责。
 4. 原申请方可通过 `GET /plans/{id}/status` 查询审批状态，响应仅含布尔字段 `approved`。放弃方案时向 `POST /plans/{id}/cancel` 发送空正文，获批后尚未进入执行的方案也可撤回。其他申请身份访问这两个接口返回 404。
 5. 原申请方用原凭证向 `POST /plans/{id}/execute` 发送空正文。服务端顺序调用已确认的只读请求，成功返回有序 `results`。进入执行即消耗方案，失败或断线后需要重新申请。执行中无法撤回批准，原有运行授权仍可撤销。
