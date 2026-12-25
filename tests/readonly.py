@@ -262,6 +262,7 @@ class ReadOnly(unittest.TestCase):
                 return calls, results
 
             calls, expected = snapshot()
+            waiting = self.preflight(client, calls, path="/plans/prepare")["id"]
             receipt = self.preflight(client, calls[2:], path="/plans/prepare")
             base = "/plans/" + receipt["id"]
             review = self.query(client, base + "/review", APPROVER)
@@ -271,12 +272,18 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(response.status, 200, response.read())
             switch("false", False)
             fallback, results = snapshot()
+            fresh = self.preflight(client, fallback, path="/plans/prepare")["id"]
+            def queued():
+                return [p["id"] for p in self.query(client, "/plans/pending", APPROVER)["pending"]]
+            self.assertEqual(queued(), [fresh])
+            self.query(client, "/plans/" + waiting + "/review", APPROVER, 409)
             self.assertEqual(results, expected)
             self.assertNotEqual(fallback, calls)
             self.preflight(client, calls, 409)
             switch("{}", False, "rejected")
             self.assertEqual(snapshot(), (fallback, expected))
             switch("true", True)
+            self.assertEqual(queued(), [])
             self.query(client, base + "/execute", VIEWER, 409, "POST")
             restored, results = snapshot()
             self.assertEqual(results, expected)

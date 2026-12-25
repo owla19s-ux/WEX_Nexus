@@ -562,11 +562,31 @@ pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value>
 async fn inbox(State(server): State<Server>, req: Request) -> Reply<Value> {
     let plans = server.plans.as_ref().ok_or(MISSING)?;
     plans.reviewer(&req)?;
+    // Snapshot before reading policy so a newly inserted plan cannot be
+    // evaluated against an older grant. Never consume a plan on a list read.
+    let candidates: Vec<_> = plans
+        .live()?
+        .iter()
+        .filter(|(_, p)| !p.approved)
+        .map(|(id, p)| (id.clone(), p.plan.clone()))
+        .collect();
+    let policy = grants(&server).await?;
+    let mut current = Vec::new();
+    for (id, plan) in candidates {
+        match plan.validate_dependencies(&server, policy.as_ref()) {
+            Ok(()) => current.push((id, plan)),
+            Err(STALE) => continue,
+            Err(error) => return Err(error),
+        }
+    }
     let entries = plans.live()?;
     let now = Instant::now();
-    let mut queue: Vec<_> = entries
+    let mut queue: Vec<_> = current
         .iter()
-        .filter(|(_, p)| !p.approved && p.expires > now)
+        .filter_map(|(id, plan)| {
+            let p = entries.get(id)?;
+            (!p.approved && p.expires > now && Arc::ptr_eq(&p.plan, plan)).then_some((id, p))
+        })
         .collect();
     queue.sort_unstable_by_key(|(id, p)| (p.expires, *id));
     let pending: Vec<_> = queue

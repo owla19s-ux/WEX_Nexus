@@ -450,6 +450,36 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.query(discovery, path, api.OWNER, 404)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_pending_policy_isolation(self):
+        self.register()
+        binary = self.root / "stub"
+        binary.write_text('#!/bin/sh\ntouch "$1/started"\nexit 1\n')
+        binary.chmod(0o700)
+        access = self.root / "access.json"
+        grants = {run: dict(owner=True, viewer=False, generation=1) for run in ("run-01", "run-02")}
+        access.write_text(json.dumps(grants))
+        with api.service(self.root, binary, access, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", api.OWNER)["contracts_by_run"]
+            def ids():
+                return [p["id"] for p in self.query(client, "/plans/pending", api.APPROVER)["pending"]]
+
+            plans = [self.preflight(client, [catalog[run][0]["request"]], token=api.OWNER,
+                                    path="/plans/prepare")["id"] for run in grants]
+            self.assertEqual(ids(), plans)
+            access.write_text("{")
+            self.query(client, "/plans/pending", api.OWNER, 401)
+            self.query(client, "/plans/pending", api.APPROVER, 503)
+            access.write_text(json.dumps(grants))
+            self.assertEqual(ids(), plans)
+            grants["run-01"].update(owner=False, generation=2)
+            access.write_text(json.dumps(grants))
+            self.assertEqual(ids(), plans[1:])
+            self.query(client, "/plans/" + plans[1] + "/review", api.APPROVER)
+            for folder in ("a", "b"):
+                self.assertFalse((self.root / folder / "started").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_revoke_earlier_batch_item(self):
         self.check_changed_batch(None, 403, b"unavailable_call")
 
