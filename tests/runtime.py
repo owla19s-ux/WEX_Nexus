@@ -1,4 +1,5 @@
 """Exercise actual SP if WEX_RUNTIME and WEX_GRID are supplied."""
+import errno
 import hashlib
 import json
 import sqlite3
@@ -448,6 +449,45 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             response = progress.getresponse()
             self.assertEqual(response.status, 200, response.read())
             self.query(discovery, path, api.OWNER, 404)
+
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_cancel_during_pending_policy_read(self):
+        access = self.root / "access.json"
+        policy = json.dumps({"run-01": dict(owner=True, viewer=True, generation=1)})
+        access.write_text(policy)
+        with api.service(self.root, access=access, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", api.PLANNER)["contracts_by_run"]
+            call = catalog["run-01"][0]["request"]
+            receipt = self.preflight(client, [call], token=api.PLANNER, path="/plans/prepare")
+            base = "/plans/" + receipt["id"]
+            # Gate just the inbox policy read. Opening the writer proves the
+            # reader has reached the pipe without relying on scheduling delays.
+            access.unlink()
+            os.mkfifo(access)
+            inbox = self.client(address)
+            inbox.request("GET", "/plans/pending", headers={"Authorization": f"Bearer {api.APPROVER}"})
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    writer = os.open(access, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as error:
+                    if error.errno != errno.ENXIO or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            with os.fdopen(writer, "w") as gate:
+                access.unlink()
+                access.write_text(policy)
+                self.query(client, base + "/cancel", api.PLANNER, 200, "POST")
+                fresh = self.preflight(client, [call], token=api.PLANNER, path="/plans/prepare")
+                gate.write(policy)
+            response = inbox.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read()), {"pending": []})
+            rows = self.query(client, "/plans/pending", api.APPROVER)["pending"]
+            self.assertEqual([row["id"] for row in rows], [fresh["id"]])
+            self.query(client, base + "/review", api.APPROVER, 404)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_pending_policy_isolation(self):
