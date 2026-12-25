@@ -609,6 +609,10 @@ async fn main() -> std::io::Result<()> {
             "sessions must differ"
         );
     }
+    let expiry = server
+        .plans
+        .clone()
+        .map(|plans| tokio::spawn(plans.expire()));
     let app = Router::new()
         .merge(preflight::routes())
         .route("/runtime/services", get(diagnostics))
@@ -628,7 +632,12 @@ async fn main() -> std::io::Result<()> {
     let task = watcher.map(|watcher| tokio::spawn(watcher.run(runtime, health)));
     println!("http://{}", listener.local_addr()?);
     let result = axum::serve(listener, app).await;
-    for task in task.into_iter().chain(provider_task).chain(primary_task) {
+    for task in task
+        .into_iter()
+        .chain(provider_task)
+        .chain(primary_task)
+        .chain(expiry)
+    {
         task.abort();
     }
     result

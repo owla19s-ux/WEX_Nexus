@@ -11,9 +11,12 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::{Notify, Semaphore},
+    time::Instant,
+};
 
 const MAX_CALLS: usize = 32;
 const MAX_BYTES: usize = 32768;
@@ -372,6 +375,25 @@ impl Checked {
             .collect()
     }
 
+    fn validate_dependencies(
+        &self,
+        server: &Server,
+        policy: Option<&crate::Grants>,
+    ) -> Result<(), Error> {
+        let scope = server.runtime.validate_registry(&self.workspace)?;
+        server.runtime.validate_contracts(&self.contracts)?;
+        for recipe in self.workspace.recipes.values() {
+            workspace::Runtime::validate_recipe(&scope, recipe)?;
+        }
+        for call in &self.leases {
+            call.bound.validate(&scope)?;
+            if policy.and_then(|rules| rules.get(&call.bound.run.id)) != call.grant.as_ref() {
+                return Err(STALE);
+            }
+        }
+        Ok(())
+    }
+
     async fn current(&self, server: &Server) -> Result<(), Error> {
         let (calls, _) = resolve(
             server,
@@ -400,6 +422,7 @@ pub struct Plans {
     pub planner: Option<String>,
     pending: Mutex<HashMap<String, Pending>>,
     running: Semaphore,
+    inserted: Notify,
 }
 impl Plans {
     pub fn new(token: String, planner: Option<String>) -> Self {
@@ -408,6 +431,7 @@ impl Plans {
             planner,
             pending: Mutex::default(),
             running: Semaphore::new(2),
+            inserted: Notify::new(),
         }
     }
     fn live(&self) -> Result<MutexGuard<'_, HashMap<String, Pending>>, Error> {
@@ -416,6 +440,51 @@ impl Plans {
         entries.retain(|_, p| p.expires > now);
         Ok(entries)
     }
+    // One timer for the entire queue. Do not keep individual plans alive
+    // through a sleep or require another HTTP request to release leases.
+    pub async fn expire(self: Arc<Self>) {
+        loop {
+            let next = match self.live() {
+                Ok(entries) => entries.values().map(|p| p.expires).min(),
+                Err(_) => return,
+            };
+            if let Some(deadline) = next {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                self.inserted.notified().await;
+            }
+        }
+    }
+
+    async fn reclaim_if_full(&self, server: &Server, caller: Caller) -> Result<(), Error> {
+        let candidates: Vec<_> = {
+            let entries = self.live()?;
+            entries
+                .iter()
+                .filter(|(_, p)| p.plan.caller == caller)
+                .map(|(id, p)| (id.clone(), p.plan.clone()))
+                .collect()
+        };
+        if candidates.len() < MAX_PENDING {
+            return Ok(());
+        }
+        // One policy read for the caller's queue. Temporary failures must
+        // never evict an otherwise valid approval.
+        let policy = grants(server).await?;
+        for (id, plan) in candidates {
+            if plan.validate_dependencies(server, policy.as_ref()) == Err(STALE) {
+                let mut entries = self.live()?;
+                if entries
+                    .get(&id)
+                    .is_some_and(|p| Arc::ptr_eq(&p.plan, &plan))
+                {
+                    entries.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Authenticate the request before reading policy. Never keep the pending
     // map locked across I/O or revive a plan consumed during the check.
     async fn with_current(
@@ -465,6 +534,7 @@ pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value>
     let plans = server.plans.as_ref().ok_or(MISSING)?;
     let caller = caller(&server, req.headers(), req.uri())?;
     let plan = check(&server, caller, req).await?;
+    plans.reclaim_if_full(&server, caller).await?;
     let id = random_id()?;
     let mut entries = plans.live()?;
     if entries.contains_key(&id)
@@ -481,6 +551,7 @@ pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value>
             approved: false,
         },
     );
+    plans.inserted.notify_one();
     Ok(response(
         json!({"id":id,"expires_in_seconds":TTL.as_secs(),"approved":false}),
     ))
@@ -664,4 +735,70 @@ pub async fn execute(
     })
     .await
     .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "plan_timeout"))?
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
+    use crate::{composition, source, workspace::Runtime};
+    let runs = source::load("fixtures".into(), None, None).unwrap();
+    let catalog = composition::compile(include_bytes!("../compositions.json")).unwrap();
+    let runtime = Arc::new(Runtime::new(runs, catalog).unwrap());
+    let plans = Arc::new(Plans::new("reviewer".into(), None));
+    let server = Server {
+        plans: Some(plans.clone()),
+        reload: None,
+        provider_reload: None,
+        primary_reload: None,
+        runtime: runtime.clone(),
+        registry: Default::default(),
+        access: None,
+        owner: "owner".into(),
+        viewer: "viewer".into(),
+    };
+    let worker = tokio::spawn(plans.clone().expire());
+    tokio::task::yield_now().await;
+    let headers = [(header::AUTHORIZATION, "Bearer viewer".parse().unwrap())]
+        .into_iter()
+        .collect();
+    let (_, Json(catalog)) = crate::capabilities(
+        State(server.clone()),
+        headers,
+        "/capabilities/all".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let call = catalog["contracts_by_run"]["run-01"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["composition"]["id"] == "overview")
+        .unwrap();
+    let req = Request::post("/plans/prepare")
+        .header(header::AUTHORIZATION, "Bearer viewer")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"calls":[call["request"]]}).to_string(),
+        ))
+        .unwrap();
+    let (_, Json(receipt)) = prepare(State(server), req).await.unwrap();
+    let (compute, recipe) = {
+        let entries = plans.pending.lock().unwrap();
+        let pending = &entries[receipt["id"].as_str().unwrap()];
+        (
+            Arc::downgrade(&pending.plan.contracts),
+            Arc::downgrade(&pending.plan.workspace.recipes["overview"]),
+        )
+    };
+    runtime.configure_primary(b"false").unwrap();
+    runtime.publish(Default::default()).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(TTL - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(compute.upgrade().is_some() && recipe.upgrade().is_some());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    // Inspect directly: calling live() would mask a missing timer.
+    assert!(plans.pending.lock().unwrap().is_empty());
+    assert!(compute.upgrade().is_none() && recipe.upgrade().is_none());
+    worker.abort();
 }

@@ -14,3 +14,6 @@ tokio = { version = "1", features = ["macros", "rt", "net", "fs", "process", "io
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

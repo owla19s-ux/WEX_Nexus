@@ -138,6 +138,63 @@ class ReadOnly(unittest.TestCase):
             results = self.query(client, mixed, PLANNER, 200, "POST")["results"]
             self.assertEqual(results[1]["composition"]["id"], "overview")
 
+    def test_plan_capacity_after_recipe_reload(self):
+        config = self.root / "recipes.json"
+        recipes = json.loads(Path("compositions.json").read_bytes())
+        config.write_text(json.dumps(recipes))
+        with service(self.root, approval=True, compositions=config, reload=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", PLANNER)
+            batch = catalog["invocation"]["batch"]
+            requests = {i["description"]["contract"]["name"]: i["request"]
+                        for i in catalog["contracts_by_run"]["run-01"]}
+            def prepare(name, expected=200):
+                return self.preflight(client, [requests[name]], expected, PLANNER, batch["prepare"]["path"])
+            def status(plan, expected=200):
+                return self.query(client, batch["status"]["path"].format(id=plan["id"]), PLANNER, expected)
+
+            valid = prepare("progress.summary")
+            for _ in range(batch["max_pending"] - 2):
+                prepare("composition.overview")
+            obsolete = prepare("composition.brief")
+            prepare("progress.summary", 429)
+            config.write_text(json.dumps([r for r in recipes if r["id"] != "brief"]))
+            deadline = time.monotonic() + 4
+            while "brief" in self.query(client, "/capabilities", PLANNER)["compositions"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.04)
+            replacement = prepare("progress.summary")
+            prepare("progress.summary", 429)
+            status(obsolete, 404)
+            for plan in (valid, replacement):
+                self.assertFalse(status(plan)["approved"])
+
+    def test_capacity_recovery_is_scoped_to_caller(self):
+        access = self.root / "access.json"
+        def configure(generation):
+            access.write_text(json.dumps({"run-01": dict(generation=generation, owner=True, viewer=True)}))
+        configure(1)
+        with service(self.root, access=access, approval=True) as address:
+            client = self.client(address)
+            def discover():
+                catalog = self.query(client, "/capabilities", PLANNER)
+                return catalog["invocation"]["batch"], catalog["contracts_by_run"]["run-01"][0]["request"]
+            batch, request = discover()
+            def prepare(token, expected=200):
+                return self.preflight(client, [request], expected, token, batch["prepare"]["path"])
+            viewer = prepare(VIEWER)
+            for _ in range(batch["max_pending"]):
+                old = prepare(PLANNER)
+            access.write_text("{")
+            prepare(PLANNER, 503)
+            configure(1)
+            prepare(PLANNER, 429)
+            configure(2)
+            batch, request = discover()
+            prepare(PLANNER)
+            self.query(client, batch["status"]["path"].format(id=old["id"]), PLANNER, 404)
+            self.query(client, batch["status"]["path"].format(id=viewer["id"]), VIEWER, 409)
+
     def test_compute_failover(self):
         config = self.root / "primary.json"
         config.write_text("true")
