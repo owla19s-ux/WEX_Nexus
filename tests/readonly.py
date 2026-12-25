@@ -195,6 +195,39 @@ class ReadOnly(unittest.TestCase):
             self.query(client, batch["status"]["path"].format(id=old["id"]), PLANNER, 404)
             self.query(client, batch["status"]["path"].format(id=viewer["id"]), VIEWER, 409)
 
+    def test_pending_plans(self):
+        path = "/plans/pending"
+        with service(self.root) as address:
+            self.query(self.client(address), path, APPROVER, 404)
+        with service(self.root, approval=True) as address:
+            client = self.client(address)
+            def pending():
+                return self.query(client, path, APPROVER)["pending"]
+
+            self.assertEqual(pending(), [])
+            call = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]["run-01"][0]["request"]
+            ids = [self.preflight(client, [call] * n, token=token, path="/plans/prepare")["id"]
+                   for n, token in enumerate((PLANNER, VIEWER, OWNER), 1)]
+            for token in (None, OWNER, VIEWER, PLANNER):
+                self.query(client, path, token, 401)
+            self.query(client, path + "?caller=owner", APPROVER, 400)
+            rows = pending()
+            for row in rows:
+                self.assertTrue(0 <= row.pop("expires_in_seconds") <= 300)
+            self.assertEqual(rows, [dict(id=key, caller=role, call_count=i)
+                                   for i, (key, role) in enumerate(zip(ids, ("planner", "viewer", "owner")), 1)])
+            base = "/plans/" + ids[0]
+            review = self.query(client, base + "/review", APPROVER)
+            client.request("POST", base + "/approve", headers={
+                "Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": review["confirmation"]})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            self.assertEqual([row["id"] for row in pending()], ids[1:])
+            self.query(client, "/plans/" + ids[1] + "/cancel", VIEWER, 200, "POST")
+            self.query(client, "/plans/" + ids[2] + "/reject", APPROVER, 200, "POST")
+            self.assertEqual(pending(), [])
+            self.query(client, base + "/execute", PLANNER, 200, "POST")
+
     def test_compute_failover(self):
         config = self.root / "primary.json"
         config.write_text("true")

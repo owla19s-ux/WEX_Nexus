@@ -74,6 +74,7 @@ pub fn routes() -> axum::Router<Server> {
     let router = CANCEL.mount(router, cancel);
     EXECUTE
         .mount(router, execute)
+        .route("/plans/pending", axum::routing::get(inbox))
         .route("/plans/{id}/review", axum::routing::get(inspect))
         .route("/plans/{id}/approve", axum::routing::post(approve))
         .route("/plans/{id}/reject", axum::routing::post(reject))
@@ -555,6 +556,29 @@ pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value>
     Ok(response(
         json!({"id":id,"expires_in_seconds":TTL.as_secs(),"approved":false}),
     ))
+}
+
+// Metadata only. Review remains the authority for the calls and confirmation.
+async fn inbox(State(server): State<Server>, req: Request) -> Reply<Value> {
+    let plans = server.plans.as_ref().ok_or(MISSING)?;
+    plans.reviewer(&req)?;
+    let entries = plans.live()?;
+    let now = Instant::now();
+    let mut queue: Vec<_> = entries
+        .iter()
+        .filter(|(_, p)| !p.approved && p.expires > now)
+        .collect();
+    queue.sort_unstable_by_key(|(id, p)| (p.expires, *id));
+    let pending: Vec<_> = queue
+        .into_iter()
+        .map(|(id, p)| {
+            json!({
+                "id": id, "caller": p.plan.caller, "call_count": p.plan.calls.len(),
+                "expires_in_seconds": (p.expires - now).as_secs()
+            })
+        })
+        .collect();
+    Ok(response(json!({"pending":pending})))
 }
 
 pub async fn inspect(

@@ -208,7 +208,9 @@ X-Nexus-Binding: <binding-from-catalog>
 
 默认关闭。启用时给服务端设置 NEXUS_APPROVER，可另设 NEXUS_PLANNER。各会话均用互不相同、至少 32 位的随机字母数字串。仅把 PLANNER 交给需要代拟方案的客户端。它只能按 VIEWER 的权限发现目录、预检、提交、查询和撤回自己的方案，获批后才能执行，不能直接调用读取接口。OWNER 和 VIEWER 也可以提交方案，仍保留原有直接读取权限。每种凭证对应一个身份，共享凭证的客户端之间没有隔离。
 
-1. 申请方按上面的预检格式向 `POST /plans/prepare` 提交方案，得到随机 `id`。把 id 交给独立的审批端。
+仅 APPROVER 可请求 `GET /plans/pending`。响应的 `pending` 数组按到期时间升序列出尚未批准的申请，每项仅含 `id`、`caller`、调用次数 `call_count` 和向下取整的剩余秒数 `expires_in_seconds`。列表不会提供确认值、读取业务数据或延长有效期。列表只是快照，逐项审核仍需调用 review。
+
+1. 申请方按上面的预检格式向 `POST /plans/prepare` 提交方案，得到随机 `id`。审批端可直接查阅待审列表，也可接收申请方提供的 id。
 2. 审批端用 APPROVER 作为 Bearer 凭证请求 `GET /plans/{id}/review`。向用户展示服务端保存的申请身份、运行、能力、权限、顺序和重复次数。不要仅展示申请方提供的摘要。
 3. 用户同意后，审批端用同一审批凭证向 `POST /plans/{id}/approve` 发送空正文，在 `X-Nexus-Confirmation` 头携带审核响应的 `confirmation`。拒绝或撤回尚未执行的批准用 `POST /plans/{id}/reject`。审批凭证和确认值都不交给申请方。服务端验证凭证，用户交互由可信审批端负责。
 4. 原申请方可通过 `GET /plans/{id}/status` 查询审批状态，响应仅含布尔字段 `approved`。放弃方案时向 `POST /plans/{id}/cancel` 发送空正文，获批后尚未进入执行的方案也可撤回。其他申请身份访问这两个接口返回 404。
