@@ -186,17 +186,43 @@ impl<'de> serde::de::Visitor<'de> for UniqueGrants {
     }
 }
 
+const ACCESS_UNAVAILABLE: Error = (StatusCode::SERVICE_UNAVAILABLE, "access_unavailable");
+const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+static POLICY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+fn read_policy(path: &std::path::Path) -> Result<Grants, Error> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| ACCESS_UNAVAILABLE)?;
+    if bytes.len() as u64 > MAX_POLICY_BYTES {
+        return Err(ACCESS_UNAVAILABLE);
+    }
+    let mut reader = serde_json::Deserializer::from_slice(&bytes);
+    let rules = serde::Deserializer::deserialize_map(&mut reader, UniqueGrants)
+        .map_err(|_| ACCESS_UNAVAILABLE)?;
+    reader.end().map_err(|_| ACCESS_UNAVAILABLE)?;
+    Ok(rules)
+}
+
 async fn grants(server: &Server) -> Result<Option<Grants>, Error> {
-    let Some(path) = &server.access else {
+    let Some(path) = server.access.clone() else {
         return Ok(None);
     };
-    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "access_unavailable");
-    let bytes = tokio::fs::read(path).await.map_err(|_| unavailable)?;
-    let mut reader = serde_json::Deserializer::from_slice(&bytes);
-    let rules =
-        serde::Deserializer::deserialize_map(&mut reader, UniqueGrants).map_err(|_| unavailable)?;
-    reader.end().map_err(|_| unavailable)?;
-    Ok(Some(rules))
+    // A timeout cannot interrupt an OS read. Keep the permit inside the
+    // blocking task, including after a caller disconnects or times out.
+    let permit = POLICY_READS.try_acquire().map_err(|_| ACCESS_UNAVAILABLE)?;
+    let read = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read_policy(&path)
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), read)
+        .await
+        .map_err(|_| ACCESS_UNAVAILABLE)?
+        .map_err(|_| ACCESS_UNAVAILABLE)?
+        .map(Some)
 }
 
 fn permitted(run: &Run, owner: bool, policy: Option<&Grants>) -> Vec<Operation> {
@@ -451,7 +477,7 @@ async fn invoke(
     }
     let dir = match initial.as_ref().and_then(|g| g.directory.as_ref()) {
         Some(path) if path.is_absolute() => path.clone(),
-        Some(_) => return Err((StatusCode::SERVICE_UNAVAILABLE, "access_unavailable")),
+        Some(_) => return Err(ACCESS_UNAVAILABLE),
         None => entry.directory.clone(),
     };
     let binding =

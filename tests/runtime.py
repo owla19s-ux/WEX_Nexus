@@ -449,6 +449,69 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             response = progress.getresponse()
             self.assertEqual(response.status, 200, response.read())
             self.query(discovery, path, api.OWNER, 404)
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_timed_out_policy_reads_remain_bounded(self):
+        access = self.root / "access.json"
+        os.mkfifo(access)
+        with api.service(self.root, access=access) as address:
+            client = self.client(address)
+            with os.fdopen(os.open(access, os.O_RDWR | os.O_NONBLOCK), "wb"):
+                readers = [self.client(address) for _ in range(8)]
+                for reader in readers:
+                    reader.request("GET", "/capabilities", headers={"Authorization": f"Bearer {api.OWNER}"})
+                for reader in readers:
+                    response = reader.getresponse()
+                    self.assertEqual(response.status, 503, response.read())
+                access.unlink()
+                access.write_text(json.dumps({"run-01": dict(owner=True, viewer=True, generation=1)}))
+                # The timed-out workers still hold their slots. A ninth
+                # policy read must not start even though the new file is ready.
+                self.query(client, api.A, api.VIEWER, 503)
+                self.query(client, "/runtime/services", api.OWNER)
+            deadline = time.monotonic() + 2
+            while True:
+                client.request("GET", api.A, headers={"Authorization": f"Bearer {api.VIEWER}"})
+                response = client.getresponse()
+                body = response.read()
+                if response.status == 200:
+                    break
+                self.assertEqual(response.status, 503, body)
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_stalled_policy_timeout_and_recovery(self):
+        access = self.root / "access.json"
+        policy = json.dumps({"run-01": dict(owner=True, viewer=True, generation=1)})
+        access.write_text(policy)
+        with api.service(self.root, access=access, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", api.PLANNER)["contracts_by_run"]
+            call = catalog["run-01"][0]["request"]
+            receipt = self.preflight(client, [call], token=api.PLANNER, path="/plans/prepare")
+            base = "/plans/" + receipt["id"]
+            access.unlink()
+            os.mkfifo(access)
+            with os.fdopen(os.open(access, os.O_RDWR | os.O_NONBLOCK), "wb") as gate:
+                requests = [("/capabilities/all", api.PLANNER), (base + "/review", api.APPROVER),
+                            ("/plans/pending", api.APPROVER), (api.A, api.VIEWER)]
+                clients = []
+                for path, token in requests:
+                    reader = self.client(address)
+                    reader.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+                    clients.append(reader)
+                for reader in clients:
+                    response = reader.getresponse()
+                    self.assertEqual(response.status, 503)
+                    self.assertEqual(response.read(), b"access_unavailable")
+                access.unlink()
+                access.write_text(policy)
+                # New reads must not depend on completion of timed-out workers.
+                self.assertFalse(self.query(client, base + "/review", api.APPROVER)["approved"])
+                self.query(client, api.A, api.VIEWER)
+                gate.write(b"{}")
+            self.query(client, base + "/status", api.PLANNER)
+
 
     @unittest.skipUnless(os.name == "posix", "requires a named pipe")
     def test_cancel_during_pending_policy_read(self):

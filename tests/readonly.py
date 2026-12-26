@@ -195,6 +195,20 @@ class ReadOnly(unittest.TestCase):
             self.query(client, batch["status"]["path"].format(id=old["id"]), PLANNER, 404)
             self.query(client, batch["status"]["path"].format(id=viewer["id"]), VIEWER, 409)
 
+    def test_access_byte_limit(self):
+        access = self.root / "access.json"
+        policy = json.dumps({"run-01": dict(owner=True, viewer=True, generation=1)})
+        access.write_bytes(policy.encode().ljust(1024 * 1024))
+        with service(self.root, access=access) as address:
+            client = self.client(address)
+            self.query(client, A, VIEWER)
+            with access.open("ab") as stream:
+                stream.write(b" ")
+            self.assertEqual(self.query(client, A, VIEWER, 503), b"access_unavailable")
+            self.query(client, "/capabilities/all", OWNER, 503)
+            access.write_text(policy)
+            self.query(client, A, VIEWER)
+
     def test_pending_plans(self):
         path = "/plans/pending"
         with service(self.root) as address:
