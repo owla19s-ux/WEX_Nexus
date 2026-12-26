@@ -19,3 +19,8 @@ winapi-util = "0.1.11"
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
+
+[workspace]
+resolver = "2"
+members = ["crates/nexus-core"]
+default-members = [".", "crates/nexus-core"]
