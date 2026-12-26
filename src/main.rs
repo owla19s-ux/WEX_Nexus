@@ -266,7 +266,7 @@ async fn grant(
     run: &Run,
     owner: bool,
     operation: Operation,
-    dispatch: Option<&preflight::Dispatch<'_>>,
+    dispatch: Option<&preflight::Checked>,
 ) -> Result<(Option<Grant>, Vec<Operation>), Error> {
     let policy = grants(server).await?;
     let actions = permitted(run, owner, policy.as_ref());
@@ -276,7 +276,7 @@ async fn grant(
     // Recheck all approved runs against this same policy snapshot. Another
     // run can be revoked after the previous whole-plan check.
     if let Some(pin) = dispatch {
-        pin.validate_batch(server, policy.as_ref())?;
+        pin.validate_dependencies(server, policy.as_ref())?;
     }
     Ok((policy.and_then(|mut rules| rules.remove(&run.id)), actions))
 }
@@ -430,7 +430,7 @@ async fn invoke(
     owner: bool,
     headers: HeaderMap,
     uri: Uri,
-    approved: Option<preflight::Dispatch<'_>>,
+    approved: Option<&preflight::Checked>,
 ) -> Reply<Observation> {
     // Static registry. No request text is joined onto a filesystem path.
     let parts: Vec<_> = uri.path().split('/').collect();
@@ -482,7 +482,7 @@ async fn invoke(
     if !entry.supports(operation) {
         return Err(unknown);
     }
-    let (initial, actions) = grant(&server, entry, owner, operation, approved.as_ref()).await?;
+    let (initial, actions) = grant(&server, entry, owner, operation, approved).await?;
     let recipe = query.recipe()?;
     if let Some(definition) = recipe {
         if !definition.allowed(&actions) {

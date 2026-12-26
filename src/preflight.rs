@@ -245,7 +245,7 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
         caller.owner(),
         &proposal,
         &workspace,
-        &[],
+        None,
         &contracts,
     )
     .await?;
@@ -263,28 +263,16 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
 
 // Kept server-side only. Public request pins cannot identify an unversioned
 // policy edit or distinguish two instances registered under the same name.
-struct ApprovedCall {
+type Leases = std::collections::BTreeMap<String, ApprovedRun>;
+
+struct ApprovedRun {
     required: crate::Rights,
     actions: Vec<crate::Operation>,
     bound: workspace::BoundRun,
     grant: Option<crate::Grant>,
-    contracts: std::sync::Arc<crate::contracts::Api>,
 }
 
-pub struct Dispatch<'a> {
-    plan: &'a Checked,
-    call: &'a ApprovedCall,
-}
-
-impl Dispatch<'_> {
-    pub fn validate_batch(
-        &self,
-        server: &Server,
-        policy: Option<&crate::Grants>,
-    ) -> Result<(), Error> {
-        self.plan.validate_dependencies(server, policy)
-    }
-
+impl Checked {
     pub fn validate_dispatch(
         &self,
         scope: &wex_nexus::runtime::Scope,
@@ -292,13 +280,11 @@ impl Dispatch<'_> {
         run: &str,
         grant: &Option<crate::Grant>,
     ) -> Result<(), Error> {
-        if self.call.bound.run.id != run
-            || &self.call.grant != grant
-            || !std::sync::Arc::ptr_eq(&self.call.contracts, contracts)
-        {
+        let approved = self.leases.get(run).ok_or(STALE)?;
+        if &approved.grant != grant || !Arc::ptr_eq(&self.contracts, contracts) {
             return Err(STALE);
         }
-        self.call.bound.validate(scope)
+        approved.bound.validate(scope)
     }
 }
 
@@ -307,20 +293,20 @@ async fn resolve(
     owner: bool,
     proposal: &Proposal,
     workspace: &workspace::PlanSnapshot,
-    previous: &[ApprovedCall],
+    previous: Option<&Leases>,
     contracts: &std::sync::Arc<crate::contracts::Api>,
-) -> Result<(Vec<Value>, Vec<ApprovedCall>), Error> {
-    let mut leases = Vec::new();
+) -> Result<(Vec<Value>, Leases), Error> {
+    let mut leases = Leases::new();
     let policy = grants(server).await?;
     let scope = server.runtime.validate_registry(workspace)?;
     server.runtime.validate_contracts(contracts)?;
-    for approved in previous {
+    for approved in previous.into_iter().flat_map(Leases::values) {
         approved.bound.validate(&scope)?;
     }
     let invalid = (StatusCode::BAD_REQUEST, "invalid_plan");
     let denied = (StatusCode::FORBIDDEN, "unavailable_call");
     let mut review = vec![];
-    for (index, call) in proposal.calls.iter().enumerate() {
+    for call in &proposal.calls {
         let parts: Vec<_> = call.path.split('/').collect();
         let ["", "invoke", name, version, reference] = parts.as_slice() else {
             return Err(invalid);
@@ -360,18 +346,20 @@ async fn resolve(
         if published["request"] != json!(call) || !server.registry.accepts_binding(run, grant)? {
             return Err(STALE);
         }
-        if let Some(old) = previous.get(index) {
-            if old.grant.as_ref() != grant {
+        if let Some(previous) = previous {
+            if previous.get(&run.id).ok_or(STALE)?.grant.as_ref() != grant {
                 return Err(STALE);
             }
         } else {
-            leases.push(ApprovedCall {
-                required,
+            // Each item is checked separately above. Only its immutable run
+            // binding and grant are common to all operations on that run.
+            let lease = leases.entry(run.id.clone()).or_insert_with(|| ApprovedRun {
+                required: crate::Rights::new(),
                 actions,
                 bound,
                 grant: grant.cloned(),
-                contracts: contracts.clone(),
             });
+            lease.required.extend(required);
         }
         review.push(published);
     }
@@ -386,14 +374,14 @@ fn response(value: Value) -> ([(header::HeaderName, &'static str); 1], Json<Valu
     ([(header::CACHE_CONTROL, "no-store")], Json(value))
 }
 
-struct Checked {
+pub struct Checked {
     contracts: std::sync::Arc<crate::contracts::Api>,
     caller: Caller,
     proposal: Proposal,
     order: Vec<usize>,
     calls: Vec<Value>,
     workspace: workspace::PlanSnapshot,
-    leases: Vec<ApprovedCall>,
+    leases: Leases,
 }
 
 impl Checked {
@@ -402,20 +390,18 @@ impl Checked {
     }
 
     fn permission_sets_by_run(&self) -> std::collections::BTreeMap<&str, Vec<crate::Rights>> {
-        let mut groups = std::collections::BTreeMap::new();
-        for call in &self.leases {
-            let (required, _) = groups
-                .entry(call.bound.run.id.as_str())
-                .or_insert_with(|| (crate::Rights::new(), &call.actions));
-            required.extend(&call.required);
-        }
-        groups
-            .into_iter()
-            .map(|(id, (required, actions))| (id, crate::permission_sets(&required, actions)))
+        self.leases
+            .iter()
+            .map(|(id, run)| {
+                (
+                    id.as_str(),
+                    crate::permission_sets(&run.required, &run.actions),
+                )
+            })
             .collect()
     }
 
-    fn validate_dependencies(
+    pub fn validate_dependencies(
         &self,
         server: &Server,
         policy: Option<&crate::Grants>,
@@ -425,7 +411,7 @@ impl Checked {
         for recipe in self.workspace.recipes.values() {
             workspace::Runtime::validate_recipe(&scope, recipe)?;
         }
-        for call in &self.leases {
+        for call in self.leases.values() {
             call.bound.validate(&scope)?;
             let run = &call.bound.run;
             let grant = policy.and_then(|rules| rules.get(&run.id));
@@ -442,11 +428,11 @@ impl Checked {
             self.caller.owner(),
             &self.proposal,
             &self.workspace,
-            &self.leases,
+            Some(&self.leases),
             &self.contracts,
         )
         .await?;
-        if self.leases.len() != self.proposal.calls.len() || calls != self.calls {
+        if calls != self.calls {
             return Err(STALE);
         }
         Ok(())
@@ -815,7 +801,6 @@ pub async fn execute(
         // definition is shared, never a previous observation.
         for &index in &plan.order {
             let call = &plan.proposal.calls[index];
-            let approved = &plan.leases[index];
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-nexus-generation",
@@ -836,10 +821,7 @@ pub async fn execute(
                 caller.owner(),
                 headers,
                 call.path.parse().map_err(|_| STALE)?,
-                Some(Dispatch {
-                    plan: &plan,
-                    call: approved,
-                }),
+                Some(&plan),
             )
             .await?;
             // A different run or provider may have changed during this read.
@@ -894,11 +876,19 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
         .iter()
         .find(|v| v["composition"]["id"] == "overview")
         .unwrap();
+    let mut requests = vec![&call["request"]; MAX_CALLS];
+    let brief = catalog["contracts_by_run"]["run-01"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["composition"]["id"] == "brief")
+        .unwrap();
+    requests[1] = &brief["request"];
     let req = Request::post("/plans/prepare")
         .header(header::AUTHORIZATION, "Bearer viewer")
         .header(header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(
-            json!({"calls":vec![&call["request"]; MAX_CALLS]}).to_string(),
+            json!({"calls":requests}).to_string(),
         ))
         .unwrap();
     let (_, Json(receipt)) = prepare(State(server.clone()), req).await.unwrap();
@@ -915,6 +905,11 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
     };
     let (_, Json(initial)) = review().await.unwrap();
     assert_eq!(initial["calls"].as_array().unwrap().len(), MAX_CALLS);
+    assert_eq!(initial["calls"][1], *brief);
+    assert_eq!(
+        initial["permission_sets_by_run"]["run-01"],
+        json!([["progress", "research-status", "read-counts"]])
+    );
     assert_eq!(initial["expires_in_seconds"], TTL.as_secs());
     tokio::time::advance(Duration::from_secs(10)).await;
     let (_, Json(later)) = review().await.unwrap();
@@ -924,7 +919,7 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
         let entries = plans.pending.lock().unwrap();
         let pending = &entries[receipt["id"].as_str().unwrap()];
         assert_eq!(pending.plan.leases.len(), 1);
-        assert_eq!(pending.plan.calls.len(), 1);
+        assert_eq!(pending.plan.calls.len(), 2);
         (
             Arc::downgrade(&pending.plan.contracts),
             Arc::downgrade(&pending.plan.workspace.recipes["overview"]),
