@@ -735,6 +735,32 @@ pub async fn reject(
     Ok(response(json!({"rejected":true})))
 }
 
+const PLAN_TIMEOUT: Error = (StatusCode::GATEWAY_TIMEOUT, "plan_timeout");
+
+async fn run_before<T>(
+    expires: Instant,
+    work: impl std::future::Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    let deadline = expires.min(Instant::now() + TIMEOUT);
+    // Tokio polls the work before its timer and rounds timers to ticks.
+    // Check the exact deadline on every wake before resuming the batch.
+    let mut work = std::pin::pin!(work);
+    let guarded = std::future::poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            return std::task::Poll::Ready(Err(PLAN_TIMEOUT));
+        }
+        work.as_mut().poll(cx)
+    });
+    let result = tokio::time::timeout_at(deadline, guarded)
+        .await
+        .map_err(|_| PLAN_TIMEOUT)?;
+    // Building the receipt may have crossed the deadline without yielding.
+    if Instant::now() >= deadline {
+        return Err(PLAN_TIMEOUT);
+    }
+    result
+}
+
 pub async fn execute(
     State(server): State<Server>,
     Path(id): Path<String>,
@@ -758,11 +784,7 @@ pub async fn execute(
         (entries.remove(&id).ok_or(MISSING)?, permit)
     };
     let plan = pending.plan;
-    let limit = pending
-        .expires
-        .saturating_duration_since(Instant::now())
-        .min(TIMEOUT);
-    tokio::time::timeout(limit, async {
+    run_before(pending.expires, async {
         plan.current(&server).await?;
         let mut results = Vec::new();
         for (call, approved) in plan.proposal.calls.iter().zip(&plan.leases) {
@@ -803,13 +825,9 @@ pub async fn execute(
                 observation: result,
             });
         }
-        if Instant::now() >= pending.expires {
-            return Err(STALE);
-        }
         Ok(response(json!({"plan_id":id,"results":results})))
     })
     .await
-    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "plan_timeout"))?
 }
 
 #[tokio::test(start_paused = true)]
@@ -893,4 +911,40 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
     assert!(plans.pending.lock().unwrap().is_empty());
     assert!(compute.upgrade().is_none() && recipe.upgrade().is_none());
     worker.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_wins_over_simultaneously_ready_batch_work() {
+    let timeout = Err((StatusCode::GATEWAY_TIMEOUT, "plan_timeout"));
+    for lifetime in [Duration::from_secs(1), TTL] {
+        let expires = Instant::now() + lifetime;
+        let ready_at = Instant::now() + lifetime.min(TIMEOUT);
+        let mut dispatched = false;
+        let result = run_before(expires, async {
+            tokio::time::sleep_until(ready_at).await;
+            dispatched = true;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, timeout);
+        assert!(!dispatched, "a late wake must not dispatch the next item");
+    }
+    assert_eq!(run_before(Instant::now(), async { Ok(()) }).await, timeout);
+    assert_eq!(
+        run_before(Instant::now() + TTL, async { Ok(()) }).await,
+        Ok(())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_plan_never_polls_ready_source_even_between_timer_ticks() {
+    tokio::time::advance(Duration::from_micros(10)).await;
+    let mut started = false;
+    let result = run_before(Instant::now(), async {
+        started = true;
+        Ok(())
+    })
+    .await;
+    assert_eq!(result, Err(PLAN_TIMEOUT));
+    assert!(!started);
 }
