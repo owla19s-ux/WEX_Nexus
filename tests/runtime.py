@@ -660,6 +660,39 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
                 self.assertEqual([item["request"] for item in result], [call])
             self.assertEqual(marker.read_text().splitlines(), ["invoked", "invoked"])
 
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_late_approval_cannot_revive_removed_plan(self):
+        with self.batch_service() as (client, access, policy, calls):
+            for action in ("cancel", "reject", "execute"):
+                with self.subTest(action=action):
+                    base, headers = self.reviewed_plan(client, calls)
+                    delayed = self.client(f"{client.host}:{client.port}")
+                    access.unlink()
+                    os.mkfifo(access)
+                    delayed.request("POST", base + "/approve", headers=headers)
+                    with self.policy_writer(access) as gate:
+                        access.unlink()
+                        access.write_text(json.dumps(policy))
+                        if action == "execute":
+                            # A separate approver connection finishes first.
+                            client.request("POST", base + "/approve", headers=headers)
+                            response = client.getresponse()
+                            self.assertEqual(response.status, 200, response.read())
+                        token = api.APPROVER if action == "reject" else api.OWNER
+                        self.query(client, base + "/" + action, token, 200, "POST")
+                        fresh, _ = self.reviewed_plan(client, calls)
+                        gate.write(json.dumps(policy))
+                    response = delayed.getresponse()
+                    self.assertEqual((response.status, response.read()), (404, b"unknown_plan"))
+                    self.query(client, base + "/status", api.OWNER, 404)
+                    self.query(client, base + "/execute", api.OWNER, 404, "POST")
+                    self.assertFalse(self.query(client, fresh + "/status", api.OWNER)["approved"])
+                    self.query(client, fresh + "/cancel", api.OWNER, 200, "POST")
+                    if action != "execute":
+                        self.assertFalse(list(self.root.glob("*/started")))
+            for folder in ("a", "b"):
+                self.assertEqual((self.root / folder / "started").read_text().splitlines(), ["invoked"])
+
     def policy_writer(self, access):
         deadline = time.monotonic() + 2
         while True:
