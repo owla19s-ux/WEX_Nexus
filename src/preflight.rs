@@ -340,9 +340,7 @@ async fn resolve(
                 .ok_or(denied)?;
             (entry, crate::Rights::from([op]))
         };
-        if published["request"] != json!(call)
-            || !server.registry.accepts_generation(&run.id, grant)?
-        {
+        if published["request"] != json!(call) || !server.registry.accepts_binding(run, grant)? {
             return Err(STALE);
         }
         if let Some(old) = previous.get(index) {
@@ -407,9 +405,9 @@ impl Checked {
         }
         for call in &self.leases {
             call.bound.validate(&scope)?;
-            let run = &call.bound.run.id;
-            let grant = policy.and_then(|rules| rules.get(run));
-            if grant != call.grant.as_ref() || !server.registry.accepts_generation(run, grant)? {
+            let run = &call.bound.run;
+            let grant = policy.and_then(|rules| rules.get(&run.id));
+            if grant != call.grant.as_ref() || !server.registry.accepts_binding(run, grant)? {
                 return Err(STALE);
             }
         }

@@ -341,7 +341,7 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
             continue;
         }
         let rule = policy.as_ref().and_then(|rules| rules.get(&run.id));
-        if !server.registry.accepts_generation(&run.id, rule)? {
+        if !server.registry.accepts_binding(run, rule)? {
             continue;
         }
         let generation = generation_token(rule);

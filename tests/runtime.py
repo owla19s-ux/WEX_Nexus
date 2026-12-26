@@ -644,6 +644,40 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.assertEqual(restored["generation_by_run"]["run-02"], "3")
             self.assertEqual(self.query(client, api.B, api.OWNER)["generation"], "3")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_known_directory_conflicts_exclude_pending_batches(self):
+        with self.batch_service() as (client, access, policy, calls):
+            copy = shutil.copytree(self.root / "b", self.root / "copy")
+            alternate = [
+                dict(policy["run-02"], directory=str(copy.resolve())),
+                dict(policy["run-02"], directory_id=api.directory_id(copy)),
+            ]
+            plans = []
+            # Preparing a plan must not itself establish a directory binding.
+            for grant in alternate:
+                access.write_text(json.dumps({**policy, "run-02": grant}))
+                pending, _ = self.reviewed_plan(client, calls)
+                plans.append((pending, self.approve_batch(client, calls)))
+            access.write_text(json.dumps(policy))
+            self.query(client, api.B, api.OWNER)
+            for grant, (pending, approved) in zip(alternate, plans):
+                with self.subTest(field=set(grant) - set(policy["run-02"])):
+                    access.write_text(json.dumps({**policy, "run-02": grant}))
+                    self.query(client, approved + "/execute", api.OWNER, 409, "POST")
+                    self.assertFalse((self.root / "a/started").exists())
+                    self.assertEqual(self.query(client, "/plans/pending", api.APPROVER)["pending"], [])
+                    self.query(client, pending + "/review", api.APPROVER, 409)
+                    self.preflight(client, calls, 409, api.OWNER)
+                    catalog = self.query(client, "/capabilities/all", api.OWNER)
+                    self.assertEqual(catalog["runs"], ["run-01"])
+            self.assertFalse((copy / "started").exists())
+            grant = dict(alternate[0], directory_id=api.directory_id(copy), generation=2)
+            access.write_text(json.dumps({**policy, "run-02": grant}))
+            catalog = self.query(client, "/capabilities/all", api.OWNER)
+            self.assertEqual(catalog["generation_by_run"]["run-02"], "2")
+            self.query(client, api.B, api.OWNER)
+            self.assertEqual((copy / "started").read_text().splitlines(), ["invoked"])
+
     def approve_batch(self, client, calls):
         base, headers = self.reviewed_plan(client, calls)
         client.request("POST", base + "/approve", headers=headers)
