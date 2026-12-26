@@ -73,6 +73,7 @@ struct Grant {
     #[serde(default, deserialize_with = "explicit_id")]
     directory_id: Option<String>,
     generation: u64,
+    #[serde(default, deserialize_with = "explicit_directory")]
     directory: Option<PathBuf>,
     owner: Permissions,
     viewer: Permissions,
@@ -161,6 +162,16 @@ impl Permissions {
 // Omitting the pin keeps legacy configurations valid. Explicit null must fail closed.
 fn explicit_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
+}
+
+// Only an omitted override selects the registered path. Validate syntax
+// during policy loading so preflight never has to probe the filesystem.
+fn explicit_directory<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+    let path = String::deserialize(d)?;
+    if path.contains('\0') || !std::path::Path::new(&path).is_absolute() {
+        return Err(serde::de::Error::custom("expected absolute directory"));
+    }
+    Ok(Some(PathBuf::from(path)))
 }
 
 type Grants = std::collections::HashMap<String, Grant>;
@@ -495,11 +506,10 @@ async fn invoke(
         let current = server.runtime.validate_query(&query)?;
         pin.validate_dispatch(&current, &contracts, run, &initial)?;
     }
-    let dir = match initial.as_ref().and_then(|g| g.directory.as_ref()) {
-        Some(path) if path.is_absolute() => path.clone(),
-        Some(_) => return Err(ACCESS_UNAVAILABLE),
-        None => entry.directory.clone(),
-    };
+    let dir = initial
+        .as_ref()
+        .and_then(|g| g.directory.as_ref())
+        .unwrap_or(&entry.directory);
     let binding =
         identity::Directory::open(dir.clone(), initial.as_ref().map_or(0, |g| g.generation))
             .await?;
@@ -513,7 +523,7 @@ async fn invoke(
         check_compute()?;
     }
     let result = entry
-        .execute(&dir, operation, index, |reading| {
+        .execute(dir, operation, index, |reading| {
             contracts.invoke(operation, &actions, reading, recipe)
         })
         .await;

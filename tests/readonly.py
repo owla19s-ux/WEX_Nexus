@@ -195,6 +195,33 @@ class ReadOnly(unittest.TestCase):
             self.query(client, batch["status"]["path"].format(id=old["id"]), PLANNER, 404)
             self.query(client, batch["status"]["path"].format(id=viewer["id"]), VIEWER, 409)
 
+    def test_invalid_access_directory_never_falls_back_to_default(self):
+        access = self.root / "access.json"
+        rule = dict(owner=True, viewer=True, generation=1)
+        access.write_text(json.dumps({"run-01": rule}))
+        with service(self.root, access=access, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]
+            calls = [catalog["run-01"][0]["request"]]
+            receipt = self.preflight(client, calls, token=PLANNER, path="/plans/prepare")
+            base = "/plans/" + receipt["id"]
+            original = self.query(client, base + "/review", APPROVER)
+            for value in (None, "", "relative", str(self.root.resolve()) + "\x00suffix"):
+                with self.subTest(directory=value):
+                    access.write_text(json.dumps({"run-01": dict(rule, directory=value)}))
+                    for path, token in [(A, VIEWER), ("/capabilities/all", PLANNER),
+                                        (base + "/review", APPROVER), ("/plans/pending", APPROVER)]:
+                        self.assertEqual(self.query(client, path, token, 503), b"access_unavailable")
+                    for path in ("/plans/validate", "/plans/prepare"):
+                        self.preflight(client, calls, 503, PLANNER, path)
+            access.write_text(json.dumps({"run-01": rule}))
+            restored = self.query(client, base + "/review", APPROVER)
+            self.assertEqual(restored["confirmation"], original["confirmation"])
+            self.assertFalse(restored["approved"])
+            self.query(client, A, VIEWER)
+            access.write_text(json.dumps({"run-01": dict(rule, directory=str((self.root / "a").resolve()))}))
+            self.query(client, A, VIEWER)
+
     def test_access_byte_limit(self):
         access = self.root / "access.json"
         policy = json.dumps({"run-01": dict(owner=True, viewer=True, generation=1)})
