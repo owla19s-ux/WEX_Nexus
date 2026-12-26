@@ -693,6 +693,49 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             for folder in ("a", "b"):
                 self.assertEqual((self.root / folder / "started").read_text().splitlines(), ["invoked"])
 
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_full_queue_rechecks_incoming_plan_during_reclamation(self):
+        with self.batch_service() as (client, access, policy, calls):
+            policy["run-01"] = dict(policy["run-01"], viewer=True)
+            access.write_text(json.dumps(policy))
+            path = "/plans/prepare"
+
+            def prepare(call, token=api.OWNER):
+                receipt = self.preflight(client, [call], token=token, path=path)
+                return "/plans/" + receipt["id"]
+
+            viewer = prepare(calls[0], api.VIEWER)
+            capacity = self.query(client, "/capabilities/all", api.OWNER)["invocation"]["batch"]["max_pending"]
+            valid = [prepare(calls[0]) for _ in range(capacity - 1)]
+            obsolete = prepare(calls[1])
+
+            def submit_across_change(replacement, expected):
+                access.unlink()
+                os.mkfifo(access)
+                client.request("POST", path, json.dumps({"calls": [calls[1]]}), {
+                    "Authorization": f"Bearer {api.OWNER}", "Content-Type": "application/json"})
+                with self.policy_writer(access) as gate:
+                    # The initial check sees run-02. Reclamation reads the
+                    # replacement after that check has already succeeded.
+                    access.unlink()
+                    access.write_text(replacement)
+                    gate.write(json.dumps(policy))
+                response = client.getresponse()
+                self.assertEqual((response.status, response.read()), expected)
+
+            submit_across_change("{", (503, b"access_unavailable"))
+            access.write_text(json.dumps(policy))
+            self.query(client, obsolete + "/status", api.OWNER)
+            self.preflight(client, [calls[0]], 429, api.OWNER, path)
+            submit_across_change(json.dumps({"run-01": policy["run-01"]}), (409, b"stale_response"))
+            self.query(client, obsolete + "/status", api.OWNER, 404)
+            self.query(client, viewer + "/status", api.VIEWER)
+            valid.append(prepare(calls[0]))
+            self.preflight(client, [calls[0]], 429, api.OWNER, path)
+            inbox = self.query(client, "/plans/pending", api.APPROVER)["pending"]
+            self.assertCountEqual(["/plans/" + row["id"] for row in inbox], [viewer, *valid])
+            self.assertFalse(list(self.root.glob("*/started")))
+
     def policy_writer(self, access):
         deadline = time.monotonic() + 2
         while True:

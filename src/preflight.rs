@@ -476,12 +476,12 @@ impl Plans {
         }
     }
 
-    async fn reclaim_if_full(&self, server: &Server, caller: Caller) -> Result<(), Error> {
+    async fn reclaim_if_full(&self, server: &Server, incoming: &Checked) -> Result<(), Error> {
         let candidates: Vec<_> = {
             let entries = self.live()?;
             entries
                 .iter()
-                .filter(|(_, p)| p.plan.caller == caller)
+                .filter(|(_, p)| p.plan.caller == incoming.caller)
                 .map(|(id, p)| (id.clone(), p.plan.clone()))
                 .collect()
         };
@@ -502,7 +502,9 @@ impl Plans {
                 }
             }
         }
-        Ok(())
+        // Reading policy yielded after the incoming check. Apply the same
+        // snapshot to it before reusing any of the recovered capacity.
+        incoming.validate_dependencies(server, policy.as_ref())
     }
 
     // Authenticate the request before reading policy. Never keep the pending
@@ -554,7 +556,7 @@ pub async fn prepare(State(server): State<Server>, req: Request) -> Reply<Value>
     let plans = server.plans.as_ref().ok_or(MISSING)?;
     let caller = caller(&server, req.headers(), req.uri())?;
     let plan = check(&server, caller, req).await?;
-    plans.reclaim_if_full(&server, caller).await?;
+    plans.reclaim_if_full(&server, &plan).await?;
     let id = random_id()?;
     let mut entries = plans.live()?;
     if entries.contains_key(&id)
