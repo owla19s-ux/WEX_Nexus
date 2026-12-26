@@ -575,11 +575,7 @@ async fn main() -> std::io::Result<()> {
         let dir = identity::Directory::open(path.into(), 0)
             .await
             .map_err(|_| std::io::Error::other("cannot open directory"))?;
-        println!(
-            "{}",
-            dir.local_id()
-                .map_err(|_| std::io::Error::other("directory identity unavailable"))?
-        );
+        println!("{}", dir.local_id);
         return Ok(());
     }
     let binary = env::var_os("NEXUS_SP_BIN").map(PathBuf::from);

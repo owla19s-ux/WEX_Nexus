@@ -12,21 +12,20 @@ pub struct Directory {
     path: PathBuf,
     generation: u64,
     handle: Handle,
+    pub(crate) local_id: String,
 }
 
 impl Directory {
     // Use the open handle, never a second path lookup, to identify this object.
     #[cfg(unix)]
-    pub fn local_id(&self) -> Result<String, Error> {
+    fn id_from_metadata(meta: &std::fs::Metadata) -> String {
         use std::os::unix::fs::MetadataExt;
-        let meta = self.handle.as_file().metadata().map_err(|_| UNAVAILABLE)?;
-        Ok(format!("unix-{:x}-{:x}", meta.dev(), meta.ino()))
+        format!("unix-{:x}-{:x}", meta.dev(), meta.ino())
     }
 
     #[cfg(windows)]
-    pub fn local_id(&self) -> Result<String, Error> {
-        let info =
-            winapi_util::file::information(self.handle.as_file()).map_err(|_| UNAVAILABLE)?;
+    fn id_from_handle(handle: &Handle) -> Result<String, Error> {
+        let info = winapi_util::file::information(handle.as_file()).map_err(|_| UNAVAILABLE)?;
         Ok(format!(
             "win-{:x}-{:x}",
             info.volume_serial_number(),
@@ -35,35 +34,36 @@ impl Directory {
     }
 
     pub fn check_id(&self, expected: &str) -> Result<(), Error> {
-        if self.local_id()? != expected {
+        if self.local_id != expected {
             return Err(MISMATCH);
         }
         Ok(())
     }
 
     pub async fn open(path: PathBuf, generation: u64) -> Result<Self, Error> {
-        tokio::task::spawn_blocking(move || {
+        static OPENS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        crate::bounded_read(&OPENS, UNAVAILABLE, move || {
             // Avoid opening a named pipe in place of an unavailable directory.
             if !std::fs::metadata(&path).map_err(|_| UNAVAILABLE)?.is_dir() {
                 return Err(UNAVAILABLE);
             }
             let handle = Handle::from_path(&path).map_err(|_| UNAVAILABLE)?;
-            if !handle
-                .as_file()
-                .metadata()
-                .map_err(|_| UNAVAILABLE)?
-                .is_dir()
-            {
+            let metadata = handle.as_file().metadata().map_err(|_| UNAVAILABLE)?;
+            if !metadata.is_dir() {
                 return Err(UNAVAILABLE);
             }
+            #[cfg(unix)]
+            let local_id = Self::id_from_metadata(&metadata);
+            #[cfg(windows)]
+            let local_id = Self::id_from_handle(&handle)?;
             Ok(Self {
                 path,
                 generation,
                 handle,
+                local_id,
             })
         })
         .await
-        .map_err(|_| UNAVAILABLE)?
     }
 
     pub async fn verify(&self) -> Result<(), Error> {
@@ -119,4 +119,37 @@ impl Registry {
         }
         Ok(())
     }
+}
+
+#[test]
+fn directory_deadline_includes_waiting_for_a_worker() {
+    use std::time::Duration;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let path = PathBuf::from("fixtures/a");
+        let original = Directory::open(path.clone(), 1).await.unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+        });
+        started.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(Directory::open(path.clone(), 2), original.verify())
+        })
+        .await;
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        let (opened, verified) = result.expect("directory checks must bound queue time");
+        assert_eq!(opened.err(), Some(UNAVAILABLE));
+        assert_eq!(verified, Err(UNAVAILABLE));
+        original.verify().await.unwrap();
+        let current = Directory::open(path, 3).await.unwrap();
+        assert_eq!(current.handle, original.handle);
+    });
 }
