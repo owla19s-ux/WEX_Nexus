@@ -22,5 +22,5 @@ tokio = { version = "1", features = ["test-util"] }
 
 [workspace]
 resolver = "2"
-members = ["crates/nexus-core", "crates/nexus-capability"]
-default-members = [".", "crates/nexus-core", "crates/nexus-capability"]
+members = ["crates/nexus-core", "crates/nexus-capability", "crates/nexus-workflow"]
+default-members = [".", "crates/nexus-core", "crates/nexus-capability", "crates/nexus-workflow"]
