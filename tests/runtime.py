@@ -189,8 +189,13 @@ class Runtime(unittest.TestCase):
             sp(folder, "research-queue-create", "demo",
                data=b'{"plans":["layout"],"budget":4}')
         sp("a", "research-local-step", "layout", "128")
+        runs = self.root / "runs.json"
+        entries = json.loads(runs.read_bytes())
+        for entry in entries[:2]:
+            entry["provider"] = "wex-sp"
+        runs.write_text(json.dumps(entries))
         before, locks = snapshot(self.root)
-        with api.service(self.root, RUNTIME) as address:
+        with api.service(self.root, RUNTIME, runs=runs, approval=True) as address:
             client = self.client(address)
             for _ in range(2):
                 plan = self.query(client, api.A, api.VIEWER)["status"]
@@ -211,6 +216,24 @@ class Runtime(unittest.TestCase):
             self.assertEqual(len(batch["cases"]), 3)
             self.query(client, window + "-1", api.VIEWER, 404)
             self.query(client, window + "4", api.VIEWER, 502)
+
+            # Use the same published composition across both real adapters.
+            catalog = self.query(client, "/capabilities/all", api.OWNER)["contracts_by_run"]
+            overview = {run: next(item["request"] for item in items
+                                  if item["description"]["contract"]["name"] == "composition.overview")
+                        for run, items in catalog.items()}
+            calls = [overview[run] for run in ("run-01", "run-03", "run-02", "run-01")]
+            base = self.approve_batch(client, calls)
+            self.query(client, base + "/execute", api.VIEWER, 404, "POST")
+            results = self.query(client, base + "/execute", api.OWNER, 200, "POST")["results"]
+            self.assertEqual([r["request"] for r in results], calls)
+            self.assertEqual([r["provider"] for r in results], ["wex-sp", "counts", "wex-sp", "wex-sp"])
+            for i, call in enumerate(calls):
+                direct = self.query(client, call["path"], api.OWNER)
+                for receipt in (direct, results[i]):
+                    self.assertIsInstance(receipt["status"].pop("read_at_ms"), int)
+                self.assertEqual(results[i], dict(direct, index=i))
+            self.query(client, base + "/execute", api.OWNER, 404, "POST")
         after, new_locks = snapshot(self.root)
         self.assertEqual(before, after)
         print("transaction locks before/after:", list(locks), list(new_locks),
