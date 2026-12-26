@@ -209,6 +209,51 @@ class ReadOnly(unittest.TestCase):
             access.write_text(policy)
             self.query(client, A, VIEWER)
 
+    def test_incomplete_plan_bodies_preserve_state(self):
+        with service(self.root, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]
+            calls = [catalog["run-01"][0]["request"]]
+
+            def prepare():
+                receipt = self.preflight(client, calls, token=PLANNER, path="/plans/prepare")
+                base = "/plans/" + receipt["id"]
+                review = self.query(client, base + "/review", APPROVER)
+                return base, {"Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": review["confirmation"]}
+
+            waiting, confirm = prepare()
+            approved, headers = prepare()
+            client.request("POST", approved + "/approve", headers=headers)
+            response = client.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+
+            # Leave each upload unfinished, including the terminating chunk
+            # of otherwise empty action requests. No state change may occur.
+            caller = {"Authorization": f"Bearer {PLANNER}"}
+            proposal = {**caller, "Content-Type": "application/json"}
+            requests = [
+                ("/plans/validate", proposal, b"1\r\n{\r\n"),
+                ("/plans/prepare", proposal, b"1\r\n{\r\n"),
+                (waiting + "/approve", confirm, b""),
+                (waiting + "/reject", {"Authorization": f"Bearer {APPROVER}"}, b""),
+                (approved + "/cancel", caller, b""),
+                (approved + "/execute", caller, b""),
+            ]
+            readers = []
+            for path, auth, fragment in requests:
+                reader = self.client(address)
+                reader.request("POST", path, fragment, {**auth, "Transfer-Encoding": "chunked"})
+                readers.append(reader)
+            for reader in readers:
+                response = reader.getresponse()
+                self.assertEqual((response.status, response.read()), (408, b"plan_body_timeout"))
+                reader.close()
+            queue = self.query(client, "/plans/pending", APPROVER)["pending"]
+            self.assertEqual(["/plans/" + item["id"] for item in queue], [waiting])
+            self.assertFalse(self.query(client, waiting + "/status", PLANNER)["approved"])
+            self.assertTrue(self.query(client, approved + "/status", PLANNER)["approved"])
+            self.query(client, approved + "/execute", PLANNER, 200, "POST")
+
     def test_pending_plans(self):
         path = "/plans/pending"
         with service(self.root) as address:

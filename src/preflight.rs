@@ -20,6 +20,7 @@ use tokio::{
 
 const MAX_CALLS: usize = 32;
 const MAX_BYTES: usize = 32768;
+const BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const TTL: Duration = Duration::from_secs(300);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 16;
@@ -204,9 +205,12 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
     {
         return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected_json"));
     }
-    let bytes = to_bytes(req.into_body(), MAX_BYTES)
-        .await
-        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "plan_too_large"))?;
+    let bytes = plan_body(
+        req,
+        MAX_BYTES,
+        (StatusCode::PAYLOAD_TOO_LARGE, "plan_too_large"),
+    )
+    .await?;
     let proposal: Proposal = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
     if !(1..=MAX_CALLS).contains(&proposal.calls.len()) {
         return Err(invalid);
@@ -655,10 +659,17 @@ pub async fn status(
         .await
 }
 
-async fn empty(req: Request) -> Result<(), Error> {
-    to_bytes(req.into_body(), 0)
+// One deadline for the whole upload, including the final chunk. Never
+// reserve a plan or an execution slot while waiting for a request body.
+async fn plan_body(req: Request, limit: usize, invalid: Error) -> Result<axum::body::Bytes, Error> {
+    tokio::time::timeout(BODY_TIMEOUT, to_bytes(req.into_body(), limit))
         .await
-        .map_err(|_| (StatusCode::BAD_REQUEST, "unexpected_body"))?;
+        .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "plan_body_timeout"))?
+        .map_err(|_| invalid)
+}
+
+async fn empty(req: Request) -> Result<(), Error> {
+    plan_body(req, 0, (StatusCode::BAD_REQUEST, "unexpected_body")).await?;
     Ok(())
 }
 
