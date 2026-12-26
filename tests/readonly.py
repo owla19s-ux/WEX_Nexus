@@ -814,6 +814,71 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(self.query(client, "/capabilities", OWNER)["actions"], ["progress", "read-counts"])
             self.query(client, "/compositions/overview/run-03", OWNER)
 
+    def test_nested_approval_tracks_transitive_revisions(self):
+        config = self.root / "recipes.json"
+        definitions = json.loads(Path("compositions.json").read_bytes())
+        definitions.extend([
+            dict(id="digest", label="digest", steps=[dict(organize="report", inputs=["brief", "exceptions"])]),
+            dict(id="bundle", label="bundle", steps=[dict(join=["digest", "brief"])]),
+        ])
+        config.write_text(json.dumps(definitions))
+        with service(self.root, compositions=config, reload=True, approval=True) as address:
+            client = self.client(address)
+
+            def catalog():
+                items = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]["run-01"]
+                return {item["composition"]["id"]: item for item in items if "composition" in item}
+
+            def prepare(item, approve=False):
+                receipt = self.preflight(client, [item["request"]], token=PLANNER, path="/plans/prepare")
+                base = "/plans/" + receipt["id"]
+                review = self.query(client, base + "/review", APPROVER)
+                self.assertEqual(review["calls"], [item])
+                if approve:
+                    client.request("POST", base + "/approve", headers={
+                        "Authorization": f"Bearer {APPROVER}", "X-Nexus-Confirmation": review["confirmation"]})
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200, response.read())
+                return base
+
+            before = catalog()
+            pending = prepare(before["bundle"])
+            approved = prepare(before["bundle"], True)
+            survivor = prepare(before["brief"], True)
+            current = before
+            leaf = next(item for item in definitions if item["id"] == "exceptions")
+            for label in ("changed", leaf["label"]):
+                leaf["label"] = label
+                temp = config.with_suffix(".tmp")
+                temp.write_text(json.dumps(definitions))
+                temp.replace(config)
+                deadline = time.monotonic() + 4
+                while True:
+                    updated = catalog()
+                    if updated["exceptions"] != current["exceptions"]:
+                        break
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.04)
+                for name in ("bundle", "digest", "exceptions"):
+                    self.assertNotEqual(updated[name]["request"], current[name]["request"])
+                    self.assertNotEqual(updated[name]["request"], before[name]["request"])
+                self.assertEqual(updated["brief"], before["brief"])
+                graph = updated["bundle"]["composition"]["dependencies"]
+                self.assertEqual(set(graph), {"brief", "digest", "exceptions"})
+                for name, node in graph.items():
+                    self.assertEqual(node["revision"], updated[name]["composition"]["revision"])
+                self.assertEqual(graph["exceptions"]["label"], label)
+                current = updated
+            self.assertEqual(self.query(client, "/plans/pending", APPROVER)["pending"], [])
+            self.query(client, pending + "/review", APPROVER, 409)
+            self.query(client, approved + "/execute", PLANNER, 409, "POST")
+            self.query(client, approved + "/execute", PLANNER, 404, "POST")
+            self.preflight(client, [before["bundle"]["request"]], 409, PLANNER)
+            fresh = prepare(current["bundle"], True)
+            for base, name in [(survivor, "brief"), (fresh, "bundle")]:
+                result = self.query(client, base + "/execute", PLANNER, 200, "POST")["results"][0]
+                self.assertEqual(result["composition"], current[name]["composition"])
+
     def test_registered_report_order_and_reload(self):
         config = self.root / "recipes.json"
         items = json.loads(Path("compositions.json").read_bytes())
