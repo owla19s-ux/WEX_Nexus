@@ -613,6 +613,37 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
         review = self.query(client, base + "/review", api.APPROVER)
         return base, {"Authorization": f"Bearer {api.APPROVER}", "X-Nexus-Confirmation": review["confirmation"]}
 
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_generation_rollback_blocks_batch_before_first_source(self):
+        with self.batch_service() as (client, access, policy, calls):
+            pending, _ = self.reviewed_plan(client, calls)
+            approved = self.approve_batch(client, calls)
+            access.write_text(json.dumps({**policy, "run-02": dict(policy["run-02"], generation=2)}))
+            self.query(client, api.B, api.OWNER)
+            access.write_text(json.dumps(policy))
+
+            # The saved grant matches again, but a successful read already
+            # bound run-02 to a newer generation in this process.
+            self.query(client, api.B, api.OWNER, 409)
+            self.query(client, approved + "/execute", api.OWNER, 409, "POST")
+            self.assertFalse((self.root / "a/started").exists())
+            self.assertEqual((self.root / "b/started").read_text().splitlines(), ["invoked"])
+            self.assertEqual(self.query(client, "/plans/pending", api.APPROVER)["pending"], [])
+            self.query(client, pending + "/review", api.APPROVER, 409)
+            self.query(client, pending + "/review", api.APPROVER, 404)
+            for path in ("/capabilities", "/capabilities/advanced", "/capabilities/all"):
+                catalog = self.query(client, path, api.OWNER)
+                self.assertEqual(catalog["runs"], ["run-01"])
+                self.assertNotIn("run-02", catalog["generation_by_run"])
+                self.assertNotIn("run-02", catalog["contracts_by_run"])
+            for path in ("/plans/validate", "/plans/prepare"):
+                self.preflight(client, calls, 409, api.OWNER, path)
+            self.preflight(client, calls[:1], token=api.OWNER)
+            access.write_text(json.dumps({**policy, "run-02": dict(policy["run-02"], generation=3)}))
+            restored = self.query(client, "/capabilities/all", api.OWNER)
+            self.assertEqual(restored["generation_by_run"]["run-02"], "3")
+            self.assertEqual(self.query(client, api.B, api.OWNER)["generation"], "3")
+
     def approve_batch(self, client, calls):
         base, headers = self.reviewed_plan(client, calls)
         client.request("POST", base + "/approve", headers=headers)

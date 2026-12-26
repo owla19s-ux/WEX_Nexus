@@ -340,8 +340,10 @@ async fn resolve(
                 .ok_or(denied)?;
             (entry, crate::Rights::from([op]))
         };
-        if published["request"] != json!(call) {
-            return Err((StatusCode::CONFLICT, "stale_response"));
+        if published["request"] != json!(call)
+            || !server.registry.accepts_generation(&run.id, grant)?
+        {
+            return Err(STALE);
         }
         if let Some(old) = previous.get(index) {
             if old.grant.as_ref() != grant {
@@ -405,7 +407,9 @@ impl Checked {
         }
         for call in &self.leases {
             call.bound.validate(&scope)?;
-            if policy.and_then(|rules| rules.get(&call.bound.run.id)) != call.grant.as_ref() {
+            let run = &call.bound.run.id;
+            let grant = policy.and_then(|rules| rules.get(run));
+            if grant != call.grant.as_ref() || !server.registry.accepts_generation(run, grant)? {
                 return Err(STALE);
             }
         }

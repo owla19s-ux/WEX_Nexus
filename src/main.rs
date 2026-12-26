@@ -341,6 +341,9 @@ async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri
             continue;
         }
         let rule = policy.as_ref().and_then(|rules| rules.get(&run.id));
+        if !server.registry.accepts_generation(&run.id, rule)? {
+            continue;
+        }
         let generation = generation_token(rule);
         let advanced = uri.path() != "/capabilities";
         let planner = caller == preflight::Caller::Planner;

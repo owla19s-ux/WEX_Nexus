@@ -79,6 +79,20 @@ impl Directory {
 pub struct Registry(Mutex<HashMap<String, Directory>>);
 
 impl Registry {
+    // Discovery and approval may consult successful bindings, but must
+    // never open a directory or advance a generation on their own.
+    pub fn accepts_generation(
+        &self,
+        run: &str,
+        grant: Option<&crate::Grant>,
+    ) -> Result<bool, Error> {
+        let generation = grant.map_or(0, |g| g.generation);
+        let entries = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        Ok(entries
+            .get(run)
+            .is_none_or(|known| generation >= known.generation))
+    }
+
     pub fn check(&self, run: &str, candidate: &Directory) -> Result<(), Error> {
         let entries = self.0.lock().map_err(|_| UNAVAILABLE)?;
         Self::compare(entries.get(run), candidate)
