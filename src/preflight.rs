@@ -389,18 +389,6 @@ impl Checked {
         self.order.iter().map(|&index| &self.calls[index]).collect()
     }
 
-    fn permission_sets_by_run(&self) -> std::collections::BTreeMap<&str, Vec<crate::Rights>> {
-        self.leases
-            .iter()
-            .map(|(id, run)| {
-                (
-                    id.as_str(),
-                    crate::permission_sets(&run.required, &run.actions),
-                )
-            })
-            .collect()
-    }
-
     pub fn validate_dependencies(
         &self,
         server: &Server,
@@ -445,6 +433,27 @@ struct Pending {
     confirmation: String,
     approved: bool,
 }
+impl Pending {
+    fn review(&self, id: &str) -> Value {
+        use std::collections::BTreeMap;
+        let mut providers = BTreeMap::new();
+        let mut generations = BTreeMap::new();
+        let mut permissions = BTreeMap::new();
+        for (id, run) in &self.plan.leases {
+            providers.insert(id, run.bound.run.provider.name);
+            generations.insert(id, generation_token(run.grant.as_ref()));
+            permissions.insert(id, crate::permission_sets(&run.required, &run.actions));
+        }
+        json!({
+            "id": id, "caller": self.plan.caller, "calls": self.plan.ordered_calls(),
+            "providers": providers, "generation_by_run": generations,
+            "permission_sets_by_run": permissions,
+            "expires_in_seconds": self.expires.saturating_duration_since(Instant::now()).as_secs(),
+            "confirmation": self.confirmation, "approved": self.approved
+        })
+    }
+}
+
 pub struct Plans {
     pub token: String,
     pub planner: Option<String>,
@@ -638,19 +647,7 @@ pub async fn inspect(
     let plans = server.plans.as_ref().ok_or(MISSING)?;
     plans.reviewer(&req)?;
     plans
-        .with_current(
-            &server,
-            &id,
-            |_| Ok(()),
-            |pending| {
-                json!({
-                    "id":id,"caller":pending.plan.caller,"calls":pending.plan.ordered_calls(),
-                    "permission_sets_by_run":pending.plan.permission_sets_by_run(),
-                    "expires_in_seconds":pending.expires.saturating_duration_since(Instant::now()).as_secs(),
-                    "confirmation":pending.confirmation,"approved":pending.approved
-                })
-            },
-        )
+        .with_current(&server, &id, |_| Ok(()), |pending| pending.review(&id))
         .await
 }
 

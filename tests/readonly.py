@@ -618,6 +618,8 @@ class ReadOnly(unittest.TestCase):
                 review = self.query(client, base + "/review", APPROVER)
                 self.assertEqual(review["calls"], published)
                 self.assertEqual(review["caller"], "viewer")
+                self.assertEqual(review["providers"], {"run-01": "fixture"})
+                self.assertEqual(review["generation_by_run"], {"run-01": "1"})
                 self.assertEqual(review["permission_sets_by_run"], {"run-01": [["progress", "read-counts"]]})
                 return base, review["confirmation"]
 

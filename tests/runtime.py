@@ -619,6 +619,10 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             original = overview()
             sp, counts = original["run-01"], original["run-03"]
             mixed = self.approve_batch(client, [sp, counts, sp])
+            review = self.query(client, mixed + "/review", api.APPROVER)
+            self.assertEqual(review["providers"], {"run-01": "wex-sp", "run-03": "counts"})
+            self.assertEqual(review["generation_by_run"], {"run-01": "static", "run-03": "static"})
+            self.assertNotIn(str(self.root), json.dumps(review))
             unaffected = self.approve_batch(client, [sp])
             stale = self.approve_batch(client, [counts])
             pending, _ = self.reviewed_plan(client, [counts])
