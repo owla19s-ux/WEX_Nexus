@@ -236,6 +236,31 @@ class ReadOnly(unittest.TestCase):
             access.write_text(policy)
             self.query(client, A, VIEWER)
 
+    def test_early_plan_rejection_signals_connection_close(self):
+        with service(self.root, approval=True) as address:
+            client = self.client(address)
+            for path, auth, content_type, expected in (
+                ("/plans/validate", "invalid", "application/json", 401),
+                ("/plans/prepare", PLANNER, "text/plain", 415),
+                ("/plans/unused/approve", APPROVER, "application/json", 403),
+            ):
+                with self.subTest(path=path):
+                    # The client has sent the headers only. An early error
+                    # must tell it to reconnect before sending another request.
+                    client.putrequest("POST", path)
+                    client.putheader("Authorization", f"Bearer {auth}")
+                    client.putheader("Content-Type", content_type)
+                    client.putheader("Content-Length", "10")
+                    client.endheaders()
+                    response = client.getresponse()
+                    self.assertEqual(response.status, expected, response.read())
+                    self.assertTrue(response.will_close)
+                    catalog = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]
+                    connection = client.sock
+                    self.assertIsNotNone(connection)
+                    self.preflight(client, [catalog["run-01"][0]["request"]], token=PLANNER)
+                    self.assertIs(client.sock, connection)
+
     def test_incomplete_plan_bodies_preserve_state(self):
         with service(self.root, approval=True) as address:
             client = self.client(address)
@@ -274,6 +299,7 @@ class ReadOnly(unittest.TestCase):
             for reader in readers:
                 response = reader.getresponse()
                 self.assertEqual((response.status, response.read()), (408, b"plan_body_timeout"))
+                self.assertTrue(response.will_close)
                 reader.close()
             queue = self.query(client, "/plans/pending", APPROVER)["pending"]
             self.assertEqual(["/plans/" + item["id"] for item in queue], [waiting])

@@ -79,6 +79,26 @@ pub fn routes() -> axum::Router<Server> {
         .route("/plans/{id}/review", axum::routing::get(inspect))
         .route("/plans/{id}/approve", axum::routing::post(approve))
         .route("/plans/{id}/reject", axum::routing::post(reject))
+        .layer(axum::middleware::from_fn(close_rejected_upload))
+}
+
+// Authentication and header checks can reject a request before its body
+// arrives. Hyper may then drop the socket after writing the response. Do
+// not advertise reuse or drain an untrusted upload just to keep it alive.
+async fn close_rejected_upload(
+    req: Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::body::HttpBody;
+    let upload = req.version() == axum::http::Version::HTTP_11 && !req.body().is_end_stream();
+    let mut response = next.run(req).await;
+    if upload && response.status().is_client_error() {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
+    response
 }
 
 impl Caller {
