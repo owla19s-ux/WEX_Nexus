@@ -730,9 +730,9 @@ pub async fn execute(
     let plans = server.plans.as_ref().ok_or(MISSING)?;
     let caller = caller(&server, req.headers(), req.uri())?;
     empty(req).await?;
-    let _permit = plans.running.try_acquire().map_err(|_| BUSY)?;
-    // Consume under the lock before any I/O, including failed or cancelled attempts.
-    let pending = {
+    // Report contention only for an approved plan owned by this caller.
+    // Reserve capacity and consume the plan together, without awaiting I/O.
+    let (pending, _permit) = {
         let mut entries = plans.live()?;
         let p = entries
             .get(&id)
@@ -741,7 +741,8 @@ pub async fn execute(
         if !p.approved {
             return Err((StatusCode::FORBIDDEN, "approval_required"));
         }
-        entries.remove(&id).ok_or(MISSING)?
+        let permit = plans.running.try_acquire().map_err(|_| BUSY)?;
+        (entries.remove(&id).ok_or(MISSING)?, permit)
     };
     let plan = pending.plan;
     let limit = pending

@@ -590,6 +590,8 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
         binary = self.root / "stub"
         binary.write_text("""#!/bin/sh
 echo invoked >> "$1/started"
+while [ -f "$1/hold" ]; do sleep 0.02; done
+if [ -f "$1/fail" ]; then exit 1; fi
 echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
 """)
         binary.chmod(0o700)
@@ -611,13 +613,82 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
         review = self.query(client, base + "/review", api.APPROVER)
         return base, {"Authorization": f"Bearer {api.APPROVER}", "X-Nexus-Confirmation": review["confirmation"]}
 
+    def approve_batch(self, client, calls):
+        base, headers = self.reviewed_plan(client, calls)
+        client.request("POST", base + "/approve", headers=headers)
+        response = client.getresponse()
+        self.assertEqual(response.status, 200, response.read())
+        return base
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_concurrent_execution_consumes_once(self):
+        with self.batch_service() as (client, _, _, calls):
+            base = self.approve_batch(client, calls)
+            # Send both requests before collecting either response. The
+            # winner can be either connection, but each item runs once.
+            other = self.client(f"{client.host}:{client.port}")
+            for worker in (client, other):
+                worker.request("POST", base + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+            responses = {}
+            for worker in (client, other):
+                response = worker.getresponse()
+                responses[response.status] = response.read()
+            self.assertEqual(set(responses), {200, 404})
+            self.assertEqual(responses[404], b"unknown_plan")
+            receipt = json.loads(responses[200])
+            self.assertEqual("/plans/" + receipt["plan_id"], base)
+            self.assertEqual([item["request"] for item in receipt["results"]], calls)
+            for folder in ("a", "b"):
+                self.assertEqual((self.root / folder / "started").read_text().splitlines(), ["invoked"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_execution_capacity_does_not_mask_consumption(self):
+        with self.batch_service() as (client, _, _, calls):
+            first, second, queued = [self.approve_batch(client, [call]) for call in (*calls, calls[0])]
+            waiting, _ = self.reviewed_plan(client, calls)
+            gates = [self.root / folder / "hold" for folder in ("a", "b")]
+            for gate in gates:
+                gate.touch()
+            workers = [self.client(f"{client.host}:{client.port}") for _ in gates]
+            try:
+                for worker, plan in zip(workers, (first, second)):
+                    worker.request("POST", plan + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+                deadline = time.monotonic() + 2
+                while not all(gate.with_name("started").exists() for gate in gates):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.query(client, first + "/execute", api.OWNER, 404, "POST")
+                self.query(client, queued + "/execute", api.VIEWER, 404, "POST")
+                self.query(client, waiting + "/execute", api.OWNER, 403, "POST")
+                self.assertEqual(self.query(client, queued + "/execute", api.OWNER, 429, "POST"), b"plans_busy")
+                self.assertTrue(self.query(client, queued + "/status", api.OWNER)["approved"])
+            finally:
+                for gate in gates:
+                    gate.unlink()
+            for worker in workers:
+                response = worker.getresponse()
+                self.assertEqual(response.status, 200, response.read())
+            self.query(client, queued + "/execute", api.OWNER, 200, "POST")
+            self.query(client, queued + "/execute", api.OWNER, 404, "POST")
+            self.assertEqual([gate.with_name("started").read_text().splitlines() for gate in gates],
+                             [["invoked", "invoked"], ["invoked"]])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_failed_batch_is_not_replayed(self):
+        with self.batch_service() as (client, _, _, calls):
+            base = self.approve_batch(client, [*calls, calls[0]])
+            failure = self.root / "b/fail"
+            failure.touch()
+            self.assertEqual(self.query(client, base + "/execute", api.OWNER, 502, "POST"), b"runtime_failed")
+            failure.unlink()
+            self.query(client, base + "/execute", api.OWNER, 404, "POST")
+            for folder in ("a", "b"):
+                self.assertEqual((self.root / folder / "started").read_text().splitlines(), ["invoked"])
+
     @unittest.skipUnless(os.name == "posix", "requires a named pipe")
     def test_policy_timeout_before_dispatch(self):
         with self.batch_service() as (client, access, policy, calls):
-            base, headers = self.reviewed_plan(client, calls)
-            client.request("POST", base + "/approve", headers=headers)
-            response = client.getresponse()
-            self.assertEqual(response.status, 200, response.read())
+            base = self.approve_batch(client, calls)
             waiting, confirm = self.reviewed_plan(client, calls)
             access.unlink()
             os.mkfifo(access)
@@ -639,10 +710,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
     @unittest.skipUnless(os.name == "posix", "requires a named pipe")
     def test_revoke_other_run_before_dispatch(self):
         with self.batch_service() as (client, access, policy, calls):
-            base, headers = self.reviewed_plan(client, calls)
-            client.request("POST", base + "/approve", headers=headers)
-            response = client.getresponse()
-            self.assertEqual(response.status, 200, response.read())
+            base = self.approve_batch(client, calls)
             access.unlink()
             os.mkfifo(access)
             client.request("POST", base + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
