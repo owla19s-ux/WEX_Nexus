@@ -620,6 +620,52 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
         self.assertEqual(response.status, 200, response.read())
         return base
 
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_marker_must_be_bounded_regular_file(self):
+        with self.batch_service() as (client, _, _, calls):
+            marker = self.root / "a/.nexus-source"
+            marker.write_bytes(b"alpha".ljust(65537))
+            self.assertEqual(self.query(client, api.A, api.OWNER, 502), b"output_limit")
+            marker.write_bytes(b"alpha\xff")
+            self.assertEqual(self.query(client, api.A, api.OWNER, 503), b"source_unavailable")
+            marker.unlink()
+            os.mkfifo(marker)
+            base = self.approve_batch(client, calls)
+            self.assertEqual(self.query(client, base + "/execute", api.OWNER, 503, "POST"), b"source_unavailable")
+            self.assertFalse(list(self.root.glob("*/started")))
+            marker.unlink()
+            marker.write_bytes(b"alpha".ljust(65536))
+            self.query(client, base + "/execute", api.OWNER, 404, "POST")
+            self.query(client, api.A, api.OWNER)
+            self.assertEqual((self.root / "a/started").read_text().splitlines(), ["invoked"])
+
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_marker_replaced_during_batch(self):
+        with self.batch_service() as (client, _, _, calls):
+            base = self.approve_batch(client, calls)
+            folder = self.root / "a"
+            marker = folder / ".nexus-source"
+            gate = folder / "hold"
+            gate.touch()
+            client.request("POST", base + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+            deadline = time.monotonic() + 2
+            try:
+                while not (folder / "started").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                marker.unlink()
+                os.mkfifo(marker)
+            finally:
+                gate.unlink()
+            response = client.getresponse()
+            self.assertEqual((response.status, response.read()), (503, b"source_unavailable"))
+            self.assertFalse((self.root / "b/started").exists())
+            self.assertEqual((folder / "started").read_text().splitlines(), ["invoked"])
+            marker.unlink()
+            marker.write_text("alpha")
+            self.query(client, base + "/execute", api.OWNER, 404, "POST")
+            self.query(client, api.A, api.OWNER)
+
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_concurrent_execution_consumes_once(self):
         with self.batch_service() as (client, _, _, calls):

@@ -230,6 +230,8 @@ X-Nexus-Binding: <binding-from-catalog>
 
 保持上述两个会话变量。设置 NEXUS_SP_BIN 为受信任的 wex-runtime 绝对路径，NEXUS_FIXTURES 为显式登记的本机根目录。a、b 各自是独立 SP 数据目录，包含名为 layout 的计划。登记时人工核对来源，在对应目录的 .nexus-source 文本中分别填写 alpha 和 beta。服务不创建标记，不会回退到合成数据。请勿自动为陌生目录补标记。
 
+服务端在启动 WEX-SP 前和读取结束后分别校验 `.nexus-source`。标记须为 UTF-8 普通文件，最多 64 KiB（含空白）。来源标记、合成计划和独立计数文件每次读取限时 1 秒，共用 8 个读取名额，与授权文件的名额分开。读取超时、名额耗尽或文件类型不符返回 `503 source_unavailable`，超过大小上限返回 `502 output_limit`。标记内容不匹配返回 `409 verify_identity`。
+
 | GET 路径 | 范围 |
 | --- | --- |
 | /research-status/run-01 | 整个 layout 计划 |

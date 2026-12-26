@@ -89,8 +89,8 @@ async fn execute(binary: &Path, dir: &Path, action: &Action) -> Result<Vec<u8>, 
 }
 
 async fn verify_source(dir: &Path, source: &str) -> Result<(), Error> {
-    let marker = tokio::fs::read_to_string(dir.join(".nexus-source"))
-        .await
+    let bytes = crate::source::read_small_file(&dir.join(".nexus-source")).await?;
+    let marker = std::str::from_utf8(&bytes)
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable"))?;
     if marker.trim() != source {
         return Err((StatusCode::CONFLICT, "verify_identity"));

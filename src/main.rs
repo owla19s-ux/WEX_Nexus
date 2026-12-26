@@ -211,18 +211,29 @@ async fn grants(server: &Server) -> Result<Option<Grants>, Error> {
     let Some(path) = server.access.clone() else {
         return Ok(None);
     };
+    bounded_read(&POLICY_READS, ACCESS_UNAVAILABLE, move || {
+        read_policy(&path)
+    })
+    .await
+    .map(Some)
+}
+
+async fn bounded_read<T: Send + 'static>(
+    slots: &'static tokio::sync::Semaphore,
+    unavailable: Error,
+    read: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
     // A timeout cannot interrupt an OS read. Keep the permit inside the
     // blocking task, including after a caller disconnects or times out.
-    let permit = POLICY_READS.try_acquire().map_err(|_| ACCESS_UNAVAILABLE)?;
-    let read = tokio::task::spawn_blocking(move || {
+    let permit = slots.try_acquire().map_err(|_| unavailable)?;
+    let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        read_policy(&path)
+        read()
     });
-    tokio::time::timeout(std::time::Duration::from_secs(1), read)
+    tokio::time::timeout(std::time::Duration::from_secs(1), task)
         .await
-        .map_err(|_| ACCESS_UNAVAILABLE)?
-        .map_err(|_| ACCESS_UNAVAILABLE)?
-        .map(Some)
+        .map_err(|_| unavailable)?
+        .map_err(|_| unavailable)?
 }
 
 fn permitted(run: &Run, owner: bool, policy: Option<&Grants>) -> Vec<Operation> {

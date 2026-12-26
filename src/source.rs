@@ -275,27 +275,31 @@ impl Run {
     }
 }
 
-async fn read_small_file(path: &Path) -> Result<Vec<u8>, Error> {
-    use tokio::io::AsyncReadExt;
+pub(crate) async fn read_small_file(path: &Path) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
     const LIMIT: u64 = 65536;
+    // Source stalls must not occupy the slots used for access decisions.
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable");
-    if !tokio::fs::metadata(path)
-        .await
-        .map_err(|_| unavailable)?
-        .is_file()
-    {
-        return Err(unavailable);
-    }
-    let f = tokio::fs::File::open(path).await.map_err(|_| unavailable)?;
-    let mut bytes = Vec::new();
-    f.take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| unavailable)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err((StatusCode::BAD_GATEWAY, "output_limit"));
-    }
-    Ok(bytes)
+    let path = path.to_owned();
+    crate::bounded_read(&READS, unavailable, move || {
+        if !path.metadata().map_err(|_| unavailable)?.is_file() {
+            return Err(unavailable);
+        }
+        let file = std::fs::File::open(path).map_err(|_| unavailable)?;
+        if !file.metadata().map_err(|_| unavailable)?.is_file() {
+            return Err(unavailable);
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| unavailable)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err((StatusCode::BAD_GATEWAY, "output_limit"));
+        }
+        Ok(bytes)
+    })
+    .await
 }
 
 #[tokio::test(flavor = "current_thread")]
