@@ -706,10 +706,12 @@ pub async fn status(
 // One deadline for the whole upload, including the final chunk. Never
 // reserve a plan or an execution slot while waiting for a request body.
 async fn plan_body(req: Request, limit: usize, invalid: Error) -> Result<axum::body::Bytes, Error> {
-    tokio::time::timeout(BODY_TIMEOUT, to_bytes(req.into_body(), limit))
-        .await
-        .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "plan_body_timeout"))?
-        .map_err(|_| invalid)
+    crate::before_deadline(
+        Instant::now() + BODY_TIMEOUT,
+        (StatusCode::REQUEST_TIMEOUT, "plan_body_timeout"),
+        async { to_bytes(req.into_body(), limit).await.map_err(|_| invalid) },
+    )
+    .await
 }
 
 async fn empty(req: Request) -> Result<(), Error> {
@@ -1054,4 +1056,27 @@ async fn expired_plan_never_polls_ready_source_even_between_timer_ticks() {
     .await;
     assert_eq!(result, Err(PLAN_TIMEOUT));
     assert!(!started);
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_body_frame_must_arrive_before_deadline() {
+    use axum::body::{Body, Bytes};
+    for data in [Bytes::new(), Bytes::from_static(b"{}")] {
+        let upload = |delay| {
+            let frame = data.clone();
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                tokio::time::sleep(delay).await;
+                Ok::<_, std::convert::Infallible>(frame)
+            }));
+            plan_body(Request::new(body), data.len(), MISSING)
+        };
+        assert_eq!(
+            upload(BODY_TIMEOUT).await,
+            Err((StatusCode::REQUEST_TIMEOUT, "plan_body_timeout"))
+        );
+        assert_eq!(
+            upload(BODY_TIMEOUT - Duration::from_millis(10)).await,
+            Ok(data)
+        );
+    }
 }

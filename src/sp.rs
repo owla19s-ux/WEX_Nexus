@@ -3,7 +3,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, time::timeout};
+use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, time::Instant};
 
 const INVALID: Error = (StatusCode::BAD_GATEWAY, "invalid_status");
 const LIMIT: u64 = 65536;
@@ -98,6 +98,17 @@ async fn verify_source(dir: &Path, source: &str) -> Result<(), Error> {
     Ok(())
 }
 
+async fn run_with_timeout(
+    command: impl std::future::Future<Output = Result<Vec<u8>, Error>>,
+) -> Result<Vec<u8>, Error> {
+    crate::before_deadline(
+        Instant::now() + Duration::from_secs(5),
+        (StatusCode::GATEWAY_TIMEOUT, "runtime_timeout"),
+        command,
+    )
+    .await
+}
+
 pub async fn query(
     binary: &Path,
     dir: &Path,
@@ -107,11 +118,9 @@ pub async fn query(
 ) -> Result<Value, Error> {
     verify_source(dir, source).await?;
     before_read.await?;
-    let result = timeout(Duration::from_secs(5), execute(binary, dir, &action))
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "runtime_timeout"));
+    let result = run_with_timeout(execute(binary, dir, &action)).await;
     verify_source(dir, source).await?;
-    let bytes = result??;
+    let bytes = result?;
     let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     match action {
         Action::Status => {
@@ -169,4 +178,18 @@ pub async fn query(
         }
     }
     .map_err(|_| INVALID)
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_runtime_output_is_never_used() {
+    let response = run_with_timeout(async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Ok(vec![1])
+    })
+    .await;
+    assert_eq!(
+        response,
+        Err((StatusCode::GATEWAY_TIMEOUT, "runtime_timeout"))
+    );
+    assert_eq!(run_with_timeout(async { Ok(vec![2]) }).await, Ok(vec![2]));
 }
