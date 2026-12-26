@@ -28,17 +28,19 @@ pub struct Watcher {
     known: BTreeMap<String, PlanKey>,
 }
 
-fn read(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_config(path: &Path) -> io::Result<Vec<u8>> {
     const LIMIT: u64 = 1024 * 1024;
     if !path.metadata()?.is_file() {
         return Err(io::Error::other("expected regular configuration file"));
     }
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected regular configuration file"));
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > LIMIT {
-        return Err(io::Error::other("watched configuration file exceeds 1 MiB"));
+        return Err(io::Error::other("configuration file exceeds 1 MiB"));
     }
     Ok(bytes)
 }
@@ -49,7 +51,7 @@ pub fn load(
 ) -> io::Result<(Catalog, Option<Watcher>)> {
     let Some(flag) = flag else {
         let catalog = match path {
-            Some(path) => compile(&std::fs::read(path)?)?,
+            Some(path) => compile(&read_config(&path)?)?,
             None => compile(include_bytes!("../compositions.json"))?,
         };
         return Ok((catalog, None));
@@ -59,7 +61,7 @@ pub fn load(
         return Err(invalid());
     }
     let path = path.ok_or_else(invalid)?;
-    let previous = read(&path)?;
+    let previous = read_config(&path)?;
     let catalog = compile(&previous)?;
     let known = catalog
         .iter()
@@ -103,7 +105,7 @@ impl Watcher {
 
     pub async fn run(mut self, runtime: Arc<Runtime>, health: Sender) {
         poll("composition", health, move || {
-            let bytes = read(&self.path)?;
+            let bytes = read_config(&self.path)?;
             self.apply(&runtime, bytes)
         })
         .await
@@ -127,11 +129,11 @@ pub fn watch_config(
     path: PathBuf,
     runtime: Arc<Runtime>,
 ) -> io::Result<(Monitor, tokio::task::JoinHandle<()>)> {
-    let mut previous = read(&path)?;
+    let mut previous = read_config(&path)?;
     apply(&runtime, &previous)?;
     let (tx, rx) = tokio::sync::watch::channel(Health::Healthy);
     let task = tokio::spawn(poll(label, tx, move || {
-        let bytes = read(&path)?;
+        let bytes = read_config(&path)?;
         if previous == bytes {
             return Ok(false);
         }

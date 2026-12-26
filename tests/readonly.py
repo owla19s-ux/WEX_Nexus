@@ -842,16 +842,43 @@ class ReadOnly(unittest.TestCase):
             self.assertEqual(catalog["steps_by_run"], {"run-01": []})
             self.query(client, "/compositions/overview/run-01", VIEWER, 403)
 
+    def assert_config_rejected(self, key, path):
+        env = dict(os.environ, NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER, NEXUS_FIXTURES=str(self.root))
+        for option in ("NEXUS_RUNS", "NEXUS_COMPOSITIONS", "NEXUS_RELOAD_COMPOSITIONS"):
+            env.pop(option, None)
+        env[key] = str(path)
+        result = subprocess.run([BINARY], env=env, capture_output=True, timeout=3)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(result.stdout)
+
+    def test_startup_config_limit(self):
+        runs = self.root / "runs.json"
+        compositions = self.root / "compositions.json"
+        compositions.write_bytes(Path("compositions.json").read_bytes())
+        for path in (runs, compositions):
+            path.write_bytes(path.read_bytes().ljust(1024 * 1024))
+        with service(self.root, runs=runs, compositions=compositions) as address:
+            self.query(self.client(address), "/compositions/overview/run-03", OWNER)
+        for key, path in (("NEXUS_RUNS", runs), ("NEXUS_COMPOSITIONS", compositions)):
+            with self.subTest(option=key):
+                path.write_bytes(path.read_bytes() + b" ")
+                self.assert_config_rejected(key, path)
+
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_startup_rejects_pipes_without_waiting_for_writer(self):
+        pipe = self.root / "pipe"
+        os.mkfifo(pipe)
+        for key in ("NEXUS_RUNS", "NEXUS_COMPOSITIONS"):
+            with self.subTest(option=key):
+                self.assert_config_rejected(key, pipe)
+
     def test_invalid_registry(self):
         registry = self.root / "runs.json"
         first = json.loads(registry.read_text())[0]
         for invalid in [[first, first], [dict(first, directory="../secret")],
                         [dict(first, provider="command")], [dict(first, id="run-02")]]:
             registry.write_text(json.dumps(invalid))
-            env = dict(os.environ, NEXUS_RUNS=str(registry), NEXUS_OWNER=OWNER, NEXUS_VIEWER=VIEWER)
-            result = subprocess.run([BINARY], env=env, capture_output=True, timeout=5)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertFalse(result.stdout)
+            self.assert_config_rejected("NEXUS_RUNS", registry)
 
     def test_independent_population(self):
         registry = self.root / "runs.json"

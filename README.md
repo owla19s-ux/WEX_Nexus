@@ -45,7 +45,7 @@ WEX-SP 模式下展开“查看局部批次”，输入从 0 开始的算例序�
 NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 ```
 
-[NEXUS_RUNS 示例](fixtures/runs.json) 是启动时读取的本机 JSON 数组。省略变量时沿用原来的 a、b 两项。每项需要唯一运行引用 id（run- 加数字，最长 48 字符）、来源名 source、目录 directory、类型 provider 和 owner_only。相对目录从 NEXUS_FIXTURES（默认 fixtures）解析，也可使用绝对目录。NEXUS_ACCESS 的 directory 可按代次覆盖登记目录。run-02 保持仅 OWNER 可用。登记表、目录与授权文件只交由可信本机管理员维护。
+[NEXUS_RUNS 示例](fixtures/runs.json) 是启动时读取的本机 JSON 数组。须使用普通文件，含空白最多 1 MiB。省略变量时沿用原来的 a、b 两项。每项需要唯一运行引用 id（run- 加数字，最长 48 字符）、来源名 source、目录 directory、类型 provider 和 owner_only。相对目录从 NEXUS_FIXTURES（默认 fixtures）解析，也可使用绝对目录。NEXUS_ACCESS 的 directory 可按代次覆盖登记目录。run-02 保持仅 OWNER 可用。登记表、目录与授权文件只交由可信本机管理员维护。
 
 | provider | 读取内容 |
 |---|---|
@@ -79,7 +79,7 @@ NEXUS_RUNS="$PWD/fixtures/runs.json" cargo run --locked
 
 登录后在“查看方式”选择“进度说明”或“失败与中断”。每张卡片只读取一次计划，在同一次读取上汇总和生成文字。没有失败或中断记录时仍可能有尚无终态的项。是否已归档沿用上游标记。
 
-服务默认内置 [compositions.json](compositions.json)。可将 NEXUS_COMPOSITIONS 设为本机 JSON 文件路径，重启后以该文件替换默认列表。空数组关闭命名组合，原有 /progress 仍可用。每项包含唯一 id（1 到 48 个小写英文字母、数字或连字符）、显示名称 label 和顺序固定的 steps。第一步 read-counts 适用于三类来源，旧版 research-status 仅适用于计划。两者均输出整体计数。summarize 将计数转为摘要，describe 或 exceptions 可把摘要转为说明。启动时按步骤输入输出类型检查，拒绝类型错接、循环和递归引用。未知步骤、额外字段和重复编号会使启动失败。组合不能包含命令、路径或令牌。
+服务默认内置 [compositions.json](compositions.json)。可将 NEXUS_COMPOSITIONS 设为本机普通 JSON 文件路径（含空白最多 1 MiB，关闭热重载时也适用），重启后以该文件替换默认列表。空数组关闭命名组合，原有 /progress 仍可用。每项包含唯一 id（1 到 48 个小写英文字母、数字或连字符）、显示名称 label 和顺序固定的 steps。第一步 read-counts 适用于三类来源，旧版 research-status 仅适用于计划。两者均输出整体计数。summarize 将计数转为摘要，describe 或 exceptions 可把摘要转为说明。启动时按步骤输入输出类型检查，拒绝类型错接、循环和递归引用。未知步骤、额外字段和重复编号会使启动失败。组合不能包含命令、路径或令牌。
 
 **复用已登记的组合**　下面两条说明共用同一个摘要定义。将整个数组保存为 `NEXUS_COMPOSITIONS` 指向的文件即可分别请求 `/compositions/brief/run-01` 和 `/compositions/alerts/run-01`。
 

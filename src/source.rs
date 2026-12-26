@@ -118,7 +118,7 @@ pub fn load(root: PathBuf, binary: Option<&Path>, file: Option<PathBuf>) -> io::
         registry.register("wex-sp", Reader::Plan(PlanReader::Sp(path.into())))?;
     }
     let mut runs: Vec<Run<String>> = if let Some(file) = file {
-        serde_json::from_slice(&std::fs::read(file)?).map_err(|_| invalid())?
+        serde_json::from_slice(&crate::reload::read_config(&file)?).map_err(|_| invalid())?
     } else {
         let provider = if binary.is_some() {
             "wex-sp"
