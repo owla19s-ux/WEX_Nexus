@@ -366,27 +366,41 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.query(discovery, path, api.OWNER)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
-    def test_compute_restart_rejects_pending_request(self):
+    def test_compute_restart_rejects_only_dependent_requests(self):
         self.register()
         config = self.root / "compute.json"
         config.write_text("true")
         folder = self.root / "a"
         binary = self.root / "stub"
         binary.write_text("""#!/bin/sh
-touch "$1/started"
+echo "$2" >> "$1/started"
 while [ ! -f "$1/release" ]; do sleep 0.02; done
-echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+plan='{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+if [ "$2" = research-queue-status ]; then
+    echo '{"id":"demo","completed":3,"failed":0,"interrupted":0,"total":4,"finished":false,"blocked":false,"plans":['"$plan"']}'
+else
+    echo "$plan"
+fi
 """)
         binary.chmod(0o700)
         with api.service(self.root, binary, primary=config) as address:
             discovery = self.client(address)
-            pending = self.client(address)
-            pending.timeout = 6
-            path = "/invoke/composition.overview/1/run-01"
-            pending.request("GET", path, headers={"Authorization": f"Bearer {api.OWNER}"})
+            paths = {
+                "/invoke/composition.overview/1/run-01": 409,
+                "/read-counts/run-01": 409,
+                api.A: 200,
+                "/research-queue-status/run-01": 200,
+            }
+            pending = {}
+            for path in paths:
+                worker = self.client(address)
+                worker.timeout = 6
+                worker.request("GET", path, headers={"Authorization": f"Bearer {api.OWNER}"})
+                pending[path] = worker
             deadline = time.monotonic() + 4
+            started = folder / "started"
             try:
-                while not (folder / "started").exists():
+                while not started.exists() or len(started.read_text().splitlines()) < len(paths):
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.02)
                 for enabled in [False, True]:
@@ -396,10 +410,21 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
                         time.sleep(0.04)
             finally:
                 (folder / "release").touch()
-            response = pending.getresponse()
-            self.assertEqual(response.status, 409)
-            self.assertEqual(response.read(), b"stale_response")
-            self.query(discovery, path, api.OWNER)
+            for path, worker in pending.items():
+                response = worker.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, paths[path], path)
+                if response.status == 409:
+                    self.assertEqual(body, b"stale_response")
+                else:
+                    value = json.loads(body)
+                    self.assertEqual(value["status"]["completed"], 3)
+                    self.assertNotIn("request", value)
+            self.assertCountEqual(started.read_text().splitlines(),
+                                  ["research-status"] * 3 + ["research-queue-status"])
+            for path, expected in paths.items():
+                if expected == 409:
+                    self.query(discovery, path, api.OWNER)
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_live_composition_reload(self):
