@@ -62,3 +62,6 @@ pub struct Export {
     pub name: Name,
     pub from: Outlet,
 }
+
+mod compiler;
+pub use compiler::{compile, Error, Plan, PlannedOutput, Step, MAX_LINKS, MAX_NODES};
