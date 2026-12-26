@@ -598,6 +598,68 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             for folder in ("a", "b"):
                 self.assertFalse((self.root / folder / "started").exists())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_mixed_batch_provider_restart_isolation(self):
+        self.register()
+        runs = self.root / "runs.json"
+        entries = json.loads(runs.read_bytes())
+        entries[0]["provider"] = "wex-sp"
+        runs.write_text(json.dumps([entries[0], entries[2]]))
+        providers = self.root / "providers.json"
+        providers.write_text('["wex-sp","counts"]')
+        with api.service(self.root, self.batch_binary(), runs=runs, providers=providers, approval=True) as address:
+            client = self.client(address)
+
+            def overview():
+                catalog = self.query(client, "/capabilities/all", api.OWNER)["contracts_by_run"]
+                return {run: next(item["request"] for item in items
+                                  if item["description"]["contract"]["name"] == "composition.overview")
+                        for run, items in catalog.items()}
+
+            original = overview()
+            sp, counts = original["run-01"], original["run-03"]
+            mixed = self.approve_batch(client, [sp, counts, sp])
+            unaffected = self.approve_batch(client, [sp])
+            stale = self.approve_batch(client, [counts])
+            pending, _ = self.reviewed_plan(client, [counts])
+            marker = self.root / "a/started"
+            hold = self.root / "a/hold"
+            hold.touch()
+            worker = self.client(address)
+            worker.timeout = 6
+            worker.request("POST", mixed + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+            try:
+                deadline = time.monotonic() + 4
+                while not marker.exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                for enabled in (False, True):
+                    temp = providers.with_suffix(".tmp")
+                    temp.write_text(json.dumps(["wex-sp", "counts"] if enabled else ["wex-sp"]))
+                    temp.replace(providers)
+                    while True:
+                        current = overview()
+                        self.assertEqual(current["run-01"], sp)
+                        if ("run-03" in current) == enabled:
+                            break
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.04)
+            finally:
+                hold.unlink()
+            response = worker.getresponse()
+            self.assertEqual((response.status, response.read()), (409, b"stale_response"))
+            self.assertEqual(marker.read_text().splitlines(), ["invoked"])
+            self.assertNotEqual(current["run-03"], counts)
+            self.query(client, mixed + "/execute", api.OWNER, 404, "POST")
+            self.query(client, pending + "/review", api.APPROVER, 409)
+            self.query(client, stale + "/execute", api.OWNER, 409, "POST")
+            self.preflight(client, [counts], 409, api.OWNER)
+            fresh = self.approve_batch(client, [current["run-03"]])
+            for base, call in [(unaffected, sp), (fresh, current["run-03"])]:
+                result = self.query(client, base + "/execute", api.OWNER, 200, "POST")["results"]
+                self.assertEqual([item["request"] for item in result], [call])
+            self.assertEqual(marker.read_text().splitlines(), ["invoked", "invoked"])
+
     def policy_writer(self, access):
         deadline = time.monotonic() + 2
         while True:
@@ -609,9 +671,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
                     raise
                 time.sleep(0.01)
 
-    @contextmanager
-    def batch_service(self):
-        self.register()
+    def batch_binary(self):
         binary = self.root / "stub"
         binary.write_text("""#!/bin/sh
 echo invoked >> "$1/started"
@@ -620,6 +680,12 @@ if [ -f "$1/fail" ]; then exit 1; fi
 echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
 """)
         binary.chmod(0o700)
+        return binary
+
+    @contextmanager
+    def batch_service(self):
+        self.register()
+        binary = self.batch_binary()
         access = self.root / "access.json"
         grant = dict(owner=True, viewer=False, generation=1)
         policy = {"run-01": grant, "run-02": grant}
