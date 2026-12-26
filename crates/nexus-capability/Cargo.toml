@@ -1,0 +1,9 @@
+[package]
+name = "nexus-capability"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nexus-core = { path = "../nexus-core" }
+serde = { version = "1", features = ["derive"] }

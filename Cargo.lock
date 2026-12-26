@@ -254,6 +254,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-capability"
+version = "0.1.0"
+dependencies = [
+ "nexus-core",
+ "serde",
+]
+
+[[package]]
 name = "nexus-core"
 version = "0.1.0"
 dependencies = [
