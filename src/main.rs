@@ -241,6 +241,14 @@ async fn bounded_read<T: Send + 'static>(
         let _permit = permit;
         read()
     });
+    // Dropping a JoinHandle alone detaches even jobs still in the queue.
+    struct CancelQueued(tokio::task::AbortHandle);
+    impl Drop for CancelQueued {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _cancel = CancelQueued(task.abort_handle());
     tokio::time::timeout(std::time::Duration::from_secs(1), task)
         .await
         .map_err(|_| unavailable)?
@@ -698,4 +706,43 @@ async fn main() -> std::io::Result<()> {
         task.abort();
     }
     result
+}
+
+#[test]
+fn abandoned_reads_do_not_start_when_workers_free_up() {
+    use std::time::Duration;
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+        });
+        started.await.unwrap();
+        let (seen, reads) = std::sync::mpsc::channel();
+        let queue = |name| {
+            let seen = seen.clone();
+            bounded_read(&SLOTS, ACCESS_UNAVAILABLE, move || {
+                seen.send(name).unwrap();
+                Ok(())
+            })
+        };
+        let disconnected = tokio::spawn(queue("disconnected"));
+        tokio::task::yield_now().await;
+        assert_eq!(SLOTS.available_permits(), 1);
+        disconnected.abort();
+        assert!(disconnected.await.unwrap_err().is_cancelled());
+        assert_eq!(queue("expired").await, Err(ACCESS_UNAVAILABLE));
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(reads.try_iter().collect::<Vec<_>>(), Vec::<&str>::new());
+        assert_eq!(SLOTS.available_permits(), 2);
+    });
 }
