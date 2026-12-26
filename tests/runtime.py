@@ -736,6 +736,23 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.assertCountEqual(["/plans/" + row["id"] for row in inbox], [viewer, *valid])
             self.assertFalse(list(self.root.glob("*/started")))
 
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_repeated_batch_shares_only_exact_definitions(self):
+        with self.batch_service() as (client, _, _, calls):
+            sequence = [calls[0], calls[1], calls[0], calls[0]] * 8
+            self.preflight(client, sequence + calls[:1], 400, api.OWNER)
+            stale = dict(calls[0], headers={**calls[0]["headers"], "X-Nexus-Binding": "old"})
+            self.preflight(client, sequence[:-1] + [stale], 409, api.OWNER)
+            self.assertFalse(list(self.root.glob("*/started")))
+            base = self.approve_batch(client, sequence)
+            review = self.query(client, base + "/review", api.APPROVER)
+            self.assertEqual([item["request"] for item in review["calls"]], sequence)
+            results = self.query(client, base + "/execute", api.OWNER, 200, "POST")["results"]
+            self.assertEqual([item["request"] for item in results], sequence)
+            self.assertEqual([item["index"] for item in results], list(range(len(sequence))))
+            for folder, count in [("a", 24), ("b", 8)]:
+                self.assertEqual((self.root / folder / "started").read_text().splitlines(), ["invoked"] * count)
+
     def policy_writer(self, access):
         deadline = time.monotonic() + 2
         while True:

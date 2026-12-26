@@ -190,7 +190,7 @@ pub async fn validate(State(server): State<Server>, req: Request) -> Reply<serde
     let caller = caller(&server, req.headers(), req.uri())?;
     let plan = check(&server, caller, req).await?;
     Ok(response(
-        json!({"calls":plan.calls,"executed":false,"authorization_granted":false}),
+        json!({"calls":plan.ordered_calls(),"executed":false,"authorization_granted":false}),
     ))
 }
 
@@ -215,6 +215,22 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
     if !(1..=MAX_CALLS).contains(&proposal.calls.len()) {
         return Err(invalid);
     }
+    // Many positions may share one immutable contract and lease. Compare
+    // the entire request (including every pin) before sharing anything.
+    // The wire limit above counts positions, not distinct requests.
+    let mut distinct = Vec::new();
+    let mut order = Vec::with_capacity(proposal.calls.len());
+    for call in proposal.calls {
+        let index = distinct
+            .iter()
+            .position(|known| known == &call)
+            .unwrap_or_else(|| {
+                distinct.push(call);
+                distinct.len() - 1
+            });
+        order.push(index);
+    }
+    let proposal = Proposal { calls: distinct };
     let workspace = server
         .runtime
         .plan_snapshot(proposal.calls.iter().filter_map(|call| {
@@ -238,6 +254,7 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
         caller,
         contracts,
         proposal,
+        order,
         calls: review,
         workspace,
         leases,
@@ -373,12 +390,17 @@ struct Checked {
     contracts: std::sync::Arc<crate::contracts::Api>,
     caller: Caller,
     proposal: Proposal,
+    order: Vec<usize>,
     calls: Vec<Value>,
     workspace: workspace::PlanSnapshot,
     leases: Vec<ApprovedCall>,
 }
 
 impl Checked {
+    fn ordered_calls(&self) -> Vec<&Value> {
+        self.order.iter().map(|&index| &self.calls[index]).collect()
+    }
+
     fn permission_sets_by_run(&self) -> std::collections::BTreeMap<&str, Vec<crate::Rights>> {
         let mut groups = std::collections::BTreeMap::new();
         for call in &self.leases {
@@ -614,7 +636,7 @@ async fn inbox(State(server): State<Server>, req: Request) -> Reply<Value> {
         .into_iter()
         .map(|(id, p)| {
             json!({
-                "id": id, "caller": p.plan.caller, "call_count": p.plan.calls.len(),
+                "id": id, "caller": p.plan.caller, "call_count": p.plan.order.len(),
                 "expires_in_seconds": (p.expires - now).as_secs()
             })
         })
@@ -636,7 +658,7 @@ pub async fn inspect(
             |_| Ok(()),
             |pending| {
                 json!({
-                    "id":id,"caller":pending.plan.caller,"calls":pending.plan.calls,
+                    "id":id,"caller":pending.plan.caller,"calls":pending.plan.ordered_calls(),
                     "permission_sets_by_run":pending.plan.permission_sets_by_run(),
                     "expires_in_seconds":pending.expires.saturating_duration_since(Instant::now()).as_secs(),
                     "confirmation":pending.confirmation,"approved":pending.approved
@@ -789,7 +811,11 @@ pub async fn execute(
     run_before(pending.expires, async {
         plan.current(&server).await?;
         let mut results = Vec::new();
-        for (call, approved) in plan.proposal.calls.iter().zip(&plan.leases) {
+        // Repeat the read even for identical positions. Only the checked
+        // definition is shared, never a previous observation.
+        for &index in &plan.order {
+            let call = &plan.proposal.calls[index];
+            let approved = &plan.leases[index];
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-nexus-generation",
@@ -872,7 +898,7 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
         .header(header::AUTHORIZATION, "Bearer viewer")
         .header(header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(
-            json!({"calls":[call["request"]]}).to_string(),
+            json!({"calls":vec![&call["request"]; MAX_CALLS]}).to_string(),
         ))
         .unwrap();
     let (_, Json(receipt)) = prepare(State(server.clone()), req).await.unwrap();
@@ -888,6 +914,7 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
         )
     };
     let (_, Json(initial)) = review().await.unwrap();
+    assert_eq!(initial["calls"].as_array().unwrap().len(), MAX_CALLS);
     assert_eq!(initial["expires_in_seconds"], TTL.as_secs());
     tokio::time::advance(Duration::from_secs(10)).await;
     let (_, Json(later)) = review().await.unwrap();
@@ -896,6 +923,8 @@ async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
     let (compute, recipe) = {
         let entries = plans.pending.lock().unwrap();
         let pending = &entries[receipt["id"].as_str().unwrap()];
+        assert_eq!(pending.plan.leases.len(), 1);
+        assert_eq!(pending.plan.calls.len(), 1);
         (
             Arc::downgrade(&pending.plan.contracts),
             Arc::downgrade(&pending.plan.workspace.recipes["overview"]),
