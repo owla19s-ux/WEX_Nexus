@@ -5,7 +5,7 @@ import json
 import sqlite3
 import shutil
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -530,16 +530,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             os.mkfifo(access)
             inbox = self.client(address)
             inbox.request("GET", "/plans/pending", headers={"Authorization": f"Bearer {api.APPROVER}"})
-            deadline = time.monotonic() + 2
-            while True:
-                try:
-                    writer = os.open(access, os.O_WRONLY | os.O_NONBLOCK)
-                    break
-                except OSError as error:
-                    if error.errno != errno.ENXIO or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.01)
-            with os.fdopen(writer, "w") as gate:
+            with self.policy_writer(access) as gate:
                 access.unlink()
                 access.write_text(policy)
                 self.query(client, base + "/cancel", api.PLANNER, 200, "POST")
@@ -581,6 +572,91 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.query(client, "/plans/" + plans[1] + "/review", api.APPROVER)
             for folder in ("a", "b"):
                 self.assertFalse((self.root / folder / "started").exists())
+
+    def policy_writer(self, access):
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                writer = os.open(access, os.O_WRONLY | os.O_NONBLOCK)
+                return os.fdopen(writer, "w")
+            except OSError as error:
+                if error.errno != errno.ENXIO or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    @contextmanager
+    def batch_service(self):
+        self.register()
+        binary = self.root / "stub"
+        binary.write_text("""#!/bin/sh
+echo invoked >> "$1/started"
+echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
+""")
+        binary.chmod(0o700)
+        access = self.root / "access.json"
+        grant = dict(owner=True, viewer=False, generation=1)
+        policy = {"run-01": grant, "run-02": grant}
+        access.write_text(json.dumps(policy))
+        with api.service(self.root, binary, access, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", api.OWNER)["contracts_by_run"]
+            calls = [next(i["request"] for i in catalog[run]
+                          if i["description"]["contract"]["name"] == "progress.summary")
+                     for run in policy]
+            yield client, access, policy, calls
+
+    def reviewed_plan(self, client, calls):
+        receipt = self.preflight(client, calls, token=api.OWNER, path="/plans/prepare")
+        base = "/plans/" + receipt["id"]
+        review = self.query(client, base + "/review", api.APPROVER)
+        return base, {"Authorization": f"Bearer {api.APPROVER}", "X-Nexus-Confirmation": review["confirmation"]}
+
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_policy_timeout_before_dispatch(self):
+        with self.batch_service() as (client, access, policy, calls):
+            base, headers = self.reviewed_plan(client, calls)
+            client.request("POST", base + "/approve", headers=headers)
+            response = client.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            waiting, confirm = self.reviewed_plan(client, calls)
+            access.unlink()
+            os.mkfifo(access)
+            with os.fdopen(os.open(access, os.O_RDWR | os.O_NONBLOCK), "wb"):
+                for path in ("/plans/validate", "/plans/prepare"):
+                    self.preflight(client, calls, 503, api.OWNER, path)
+                client.request("POST", waiting + "/approve", headers=confirm)
+                response = client.getresponse()
+                self.assertEqual(response.status, 503, response.read())
+                self.query(client, base + "/execute", api.OWNER, 503, "POST")
+            access.unlink()
+            access.write_text(json.dumps(policy))
+            self.query(client, base + "/execute", api.OWNER, 404, "POST")
+            self.assertFalse(self.query(client, waiting + "/review", api.APPROVER)["approved"])
+            pending = self.query(client, "/plans/pending", api.APPROVER)["pending"]
+            self.assertEqual(["/plans/" + row["id"] for row in pending], [waiting])
+            self.assertFalse(list(self.root.glob("*/started")))
+
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_revoke_other_run_before_dispatch(self):
+        with self.batch_service() as (client, access, policy, calls):
+            base, headers = self.reviewed_plan(client, calls)
+            client.request("POST", base + "/approve", headers=headers)
+            response = client.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            access.unlink()
+            os.mkfifo(access)
+            client.request("POST", base + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+            # Supply a valid snapshot for the batch check, then revoke the
+            # second run before the first invocation obtains its policy.
+            with self.policy_writer(access) as gate:
+                access.unlink()
+                access.write_text(json.dumps({"run-01": policy["run-01"]}))
+                gate.write(json.dumps(policy))
+            response = client.getresponse()
+            body = response.read()
+            self.assertFalse(list(self.root.glob("*/started")))
+            self.assertEqual((response.status, body), (409, b"stale_response"))
+            self.query(client, base + "/execute", api.OWNER, 404, "POST")
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_revoke_earlier_batch_item(self):

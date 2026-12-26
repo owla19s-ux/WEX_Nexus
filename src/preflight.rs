@@ -242,7 +242,7 @@ async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked,
 
 // Kept server-side only. Public request pins cannot identify an unversioned
 // policy edit or distinguish two instances registered under the same name.
-pub struct ApprovedCall {
+struct ApprovedCall {
     required: crate::Rights,
     actions: Vec<crate::Operation>,
     bound: workspace::BoundRun,
@@ -250,7 +250,20 @@ pub struct ApprovedCall {
     contracts: std::sync::Arc<crate::contracts::Api>,
 }
 
-impl ApprovedCall {
+pub struct Dispatch<'a> {
+    plan: &'a Checked,
+    call: &'a ApprovedCall,
+}
+
+impl Dispatch<'_> {
+    pub fn validate_batch(
+        &self,
+        server: &Server,
+        policy: Option<&crate::Grants>,
+    ) -> Result<(), Error> {
+        self.plan.validate_dependencies(server, policy)
+    }
+
     pub fn validate_dispatch(
         &self,
         scope: &wex_nexus::runtime::Scope,
@@ -258,13 +271,13 @@ impl ApprovedCall {
         run: &str,
         grant: &Option<crate::Grant>,
     ) -> Result<(), Error> {
-        if self.bound.run.id != run
-            || &self.grant != grant
-            || !std::sync::Arc::ptr_eq(&self.contracts, contracts)
+        if self.call.bound.run.id != run
+            || &self.call.grant != grant
+            || !std::sync::Arc::ptr_eq(&self.call.contracts, contracts)
         {
             return Err(STALE);
         }
-        self.bound.validate(scope)
+        self.call.bound.validate(scope)
     }
 }
 
@@ -759,7 +772,10 @@ pub async fn execute(
                 caller.owner(),
                 headers,
                 call.path.parse().map_err(|_| STALE)?,
-                Some(approved),
+                Some(Dispatch {
+                    plan: &plan,
+                    call: approved,
+                }),
             )
             .await?;
             // A different run or provider may have changed during this read.
