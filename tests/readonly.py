@@ -236,6 +236,32 @@ class ReadOnly(unittest.TestCase):
             access.write_text(policy)
             self.query(client, A, VIEWER)
 
+    def test_plan_requires_one_json_content_type(self):
+        with service(self.root, approval=True) as address:
+            client = self.client(address)
+            catalog = self.query(client, "/capabilities/all", PLANNER)["contracts_by_run"]
+            body = json.dumps({"calls": [catalog["run-01"][0]["request"]]}).encode()
+
+            def post(path, types):
+                client.putrequest("POST", path)
+                client.putheader("Authorization", f"Bearer {PLANNER}")
+                for value in types:
+                    client.putheader("Content-Type", value)
+                client.putheader("Content-Length", str(len(body)))
+                client.endheaders(body)
+                response = client.getresponse()
+                return response.status, response.read()
+
+            for path in ("/plans/prepare", "/plans/validate"):
+                for types in ([], ["application/json", "text/plain"], ["text/plain", "application/json"],
+                              ["application/json"] * 2, ["application/json; charset=utf-8, text/plain"]):
+                    with self.subTest(path=path, types=types):
+                        self.assertEqual(post(path, types), (415, b"expected_json"))
+            self.assertEqual(self.query(client, "/plans/pending", APPROVER)["pending"], [])
+            for path in ("/plans/validate", "/plans/prepare"):
+                self.assertEqual(post(path, ['Application/JSON; charset="utf-8"'])[0], 200)
+            self.assertEqual(len(self.query(client, "/plans/pending", APPROVER)["pending"]), 1)
+
     def test_early_plan_rejection_signals_connection_close(self):
         with service(self.root, approval=True) as address:
             client = self.client(address)

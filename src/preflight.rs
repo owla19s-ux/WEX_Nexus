@@ -216,14 +216,15 @@ pub async fn validate(State(server): State<Server>, req: Request) -> Reply<serde
 
 async fn check(server: &Server, caller: Caller, req: Request) -> Result<Checked, Error> {
     let invalid = (StatusCode::BAD_REQUEST, "invalid_plan");
-    if req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .is_none_or(|v| !v.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected_json"));
+    let mut types = req.headers().get_all(header::CONTENT_TYPE).iter();
+    let expected_json = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected_json");
+    let media = types
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok())
+        .ok_or(expected_json)?;
+    if types.next().is_some() || media.essence_str() != "application/json" {
+        return Err(expected_json);
     }
     let bytes = plan_body(
         req,

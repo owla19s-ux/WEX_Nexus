@@ -519,6 +519,7 @@ dependencies = [
  "axum",
  "futures-util",
  "getrandom",
+ "mime",
  "same-file",
  "serde",
  "serde_json",

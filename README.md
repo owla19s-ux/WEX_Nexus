@@ -200,7 +200,7 @@ X-Nexus-Binding: <binding-from-catalog>
 {"calls":[{"method":"GET","path":"/invoke/progress.summary/1/run-01","headers":{"X-Nexus-Generation":"static","X-Nexus-Binding":"<binding-from-catalog>"}}]}
 ```
 
-一次接受 1 到 32 项，正文最多 32 KiB。任何一项不可见或不可用返回 403，版本头不匹配返回 409，不返回部分结果。成功时 `calls` 为服务端重新生成的完整条目，保留顺序和重复项。`executed` 和 `authorization_granted` 均为 false。预检不读取业务数据、不启动外部程序、不保存方案，也不代表用户已批准或保证后续调用成功。实际调用仍逐项重新鉴权。
+预检和提交申请（`/plans/validate`、`/plans/prepare`）都要求恰好一个 `Content-Type: application/json`，可带合法参数。缺失、重复或格式错误返回 `415 expected_json`，不保存申请。一次接受 1 到 32 项，正文最多 32 KiB。任何一项不可见或不可用返回 403，版本头不匹配返回 409，不返回部分结果。成功时 `calls` 为服务端重新生成的完整条目，保留顺序和重复项。`executed` 和 `authorization_granted` 均为 false。预检不读取业务数据、不启动外部程序、不保存方案，也不代表用户已批准或保证后续调用成功。实际调用仍逐项重新鉴权。
 
 所有 `POST /plans/…` 接口开始读取正文后，须在 2 秒截止前接收完整正文，包括分块传输的结束块。恰好在截止时收到最后一块也算超时。超时返回 `408 plan_body_timeout`，该请求不创建、批准、拒绝、撤回或消耗方案，也不占用执行名额。原方案仍按原期限到期。此限制独立于批次执行时限。HTTP/1.1 客户端收到带 `Connection: close` 的错误响应后，应为下一次请求建立新连接。服务可能在读取完整正文前拒绝请求。请勿自动重发执行请求。
 
