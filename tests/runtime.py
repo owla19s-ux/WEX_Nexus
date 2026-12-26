@@ -805,6 +805,74 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.query(client, fresh + "/execute", api.OWNER, 200, "POST")
             self.assertEqual((folder / "started").read_text().splitlines(), ["invoked", "invoked"])
 
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_disconnect_releases_batch_and_source(self):
+        with self.batch_service() as (client, _, _, calls):
+            first = self.approve_batch(client, calls)
+            second = self.approve_batch(client, calls[1:])
+            queued = self.approve_batch(client, calls[:1])
+            folder = self.root / "a"
+            watch = folder / "watch"
+            os.mkfifo(watch)
+            a, b = folder / "hold", self.root / "b/hold"
+            workers = [self.client(f"{client.host}:{client.port}") for _ in range(2)]
+            with os.fdopen(os.open(watch, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as reader:
+                a.touch()
+                b.touch()
+                try:
+                    for worker, plan in zip(workers, (first, second)):
+                        worker.request("POST", plan + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+                    deadline = time.monotonic() + 2
+                    while not (self.root / "b/started").exists() or reader.read(1) != b"1":
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    self.query(client, queued + "/execute", api.OWNER, 429, "POST")
+                    workers[0].close()
+                    # EOF proves the first subprocess released its writer
+                    # without being allowed to finish by the test.
+                    while reader.read(1) != b"":
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    watch.unlink()
+                    a.unlink()
+                    self.query(client, first + "/execute", api.OWNER, 404, "POST")
+                    self.query(client, queued + "/execute", api.OWNER, 200, "POST")
+                finally:
+                    a.unlink(missing_ok=True)
+                    b.unlink(missing_ok=True)
+            response = workers[1].getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            self.assertEqual((folder / "started").read_text().splitlines(), ["invoked", "invoked"])
+            self.assertEqual((self.root / "b/started").read_text().splitlines(), ["invoked"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_source_capacity_failure_consumes_only_started_plan(self):
+        with self.batch_service() as (client, _, _, calls):
+            busy = self.approve_batch(client, calls[1:])
+            next_plan = self.approve_batch(client, calls[1:])
+            folder = self.root / "a"
+            hold, started = folder / "hold", folder / "started"
+            workers = [self.client(f"{client.host}:{client.port}") for _ in range(4)]
+            hold.touch()
+            try:
+                for worker in workers:
+                    worker.request("GET", api.A, headers={"Authorization": f"Bearer {api.OWNER}"})
+                deadline = time.monotonic() + 2
+                while not started.exists() or len(started.read_text().splitlines()) < len(workers):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertEqual(self.query(client, busy + "/execute", api.OWNER, 503, "POST"), b"busy")
+                self.query(client, busy + "/execute", api.OWNER, 404, "POST")
+                self.assertFalse((self.root / "b/started").exists())
+                self.assertTrue(self.query(client, next_plan + "/status", api.OWNER)["approved"])
+            finally:
+                hold.unlink()
+            for worker in workers:
+                response = worker.getresponse()
+                self.assertEqual(response.status, 200, response.read())
+            self.query(client, next_plan + "/execute", api.OWNER, 200, "POST")
+            self.assertEqual((self.root / "b/started").read_text().splitlines(), ["invoked"])
+
     def policy_writer(self, access):
         deadline = time.monotonic() + 2
         while True:
@@ -820,6 +888,7 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
         binary = self.root / "stub"
         binary.write_text("""#!/bin/sh
 echo invoked >> "$1/started"
+if [ -p "$1/watch" ]; then exec 3>"$1/watch"; printf 1 >&3; fi
 while [ -f "$1/hold" ]; do sleep 0.02; done
 if [ -f "$1/fail" ]; then exit 1; fi
 echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"total":4,"finished":false}'
