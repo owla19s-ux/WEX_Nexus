@@ -385,6 +385,21 @@ pub struct Checked {
 }
 
 impl Checked {
+    fn check_receipt(&self, index: usize, result: &crate::Observation) -> Result<(), Error> {
+        let call = &self.proposal.calls[index];
+        let run = self.leases.get(&result.run).ok_or(STALE)?;
+        if result.request.as_ref() != Some(call)
+            || call.path.rsplit('/').next() != Some(result.run.as_str())
+            || result.provider != run.bound.run.provider.name
+            || result.generation != call.headers.generation
+            || result.actions != run.actions
+            || self.calls[index]["composition"] != json!(result.composition)
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
     fn ordered_calls(&self) -> Vec<&Value> {
         self.order.iter().map(|&index| &self.calls[index]).collect()
     }
@@ -824,9 +839,7 @@ pub async fn execute(
             // A different run or provider may have changed during this read.
             // Recheck before dispatching another call or releasing the last result.
             plan.current(&server).await?;
-            if result.request.as_ref() != Some(call) {
-                return Err(STALE);
-            }
+            plan.check_receipt(index, &result)?;
             results.push(BatchResult {
                 index: results.len(),
                 observation: result,
@@ -837,24 +850,91 @@ pub async fn execute(
     .await
 }
 
-#[tokio::test(start_paused = true)]
-async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
+#[cfg(test)]
+fn fixture_server(definitions: &[u8]) -> Server {
     use crate::{composition, source, workspace::Runtime};
     let runs = source::load("fixtures".into(), None, None).unwrap();
-    let catalog = composition::compile(include_bytes!("../compositions.json")).unwrap();
+    let catalog = composition::compile(definitions).unwrap();
     let runtime = Arc::new(Runtime::new(runs, catalog).unwrap());
     let plans = Arc::new(Plans::new("reviewer".into(), None));
-    let server = Server {
-        plans: Some(plans.clone()),
+    Server {
+        plans: Some(plans),
         reload: None,
         provider_reload: None,
         primary_reload: None,
-        runtime: runtime.clone(),
+        runtime,
         registry: Default::default(),
         access: None,
         owner: "owner".into(),
         viewer: "viewer".into(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn receipt_requires_approved_run_and_dependency_graph() {
+    let server = fixture_server(
+        br#"[
+        {"id":"base","label":"base","steps":["read-counts","summarize"]},
+        {"id":"brief","label":"brief","steps":[{"use":"base"},"describe"]}
+    ]"#,
+    );
+    let (_, Json(catalog)) = crate::capabilities(
+        State(server.clone()),
+        [(header::AUTHORIZATION, "Bearer viewer".parse().unwrap())]
+            .into_iter()
+            .collect(),
+        "/capabilities/all".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let item = catalog["contracts_by_run"]["run-01"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["composition"]["id"] == "brief")
+        .unwrap();
+    let req = Request::post("/plans/prepare")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"calls":[item["request"]]}).to_string(),
+        ))
+        .unwrap();
+    let mut plan = check(&server, Caller::Viewer, req).await.unwrap();
+    let (_, Json(mut result)) = crate::invoke(
+        server,
+        false,
+        HeaderMap::new(),
+        item["request"]["path"].as_str().unwrap().parse().unwrap(),
+        Some(&plan),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.check_receipt(0, &result), Ok(()));
+    result.provider = "counts";
+    assert_eq!(plan.check_receipt(0, &result), Err(STALE));
+    result.provider = "fixture";
+    result.run = "run-02".into();
+    assert_eq!(plan.check_receipt(0, &result), Err(STALE));
+    result.run = "run-01".into();
+    result.generation = "7".into();
+    assert_eq!(plan.check_receipt(0, &result), Err(STALE));
+    result.generation = "static".into();
+    let actions = std::mem::take(&mut result.actions);
+    assert_eq!(plan.check_receipt(0, &result), Err(STALE));
+    result.actions = actions;
+    let composition = result.composition.take();
+    assert_eq!(plan.check_receipt(0, &result), Err(STALE));
+    result.composition = composition;
+    assert_eq!(plan.check_receipt(0, &result), Ok(()));
+    plan.calls[0]["composition"]["dependencies"]["base"]["revision"] = json!("different");
+    assert_eq!(plan.check_receipt(0, &result), Err(STALE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_queue_releases_old_compute_and_recipe_instances_at_expiry() {
+    let server = fixture_server(include_bytes!("../compositions.json"));
+    let runtime = server.runtime.clone();
+    let plans = server.plans.as_ref().unwrap().clone();
     let worker = tokio::spawn(plans.clone().expire());
     tokio::task::yield_now().await;
     let headers = [(header::AUTHORIZATION, "Bearer viewer".parse().unwrap())]
