@@ -753,6 +753,54 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             for folder, count in [("a", 24), ("b", 8)]:
                 self.assertEqual((self.root / folder / "started").read_text().splitlines(), ["invoked"] * count)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_shared_run_grant_revocation_stops_later_operations(self):
+        with self.batch_service() as (client, access, policy, _):
+            both = ["progress", "read-counts", "research-status"]
+            policy["run-01"] = dict(policy["run-01"], owner=both)
+            access.write_text(json.dumps(policy))
+
+            def requests():
+                entries = self.query(client, "/capabilities/all", api.OWNER)["contracts_by_run"]["run-01"]
+                return {item["description"]["contract"]["name"]: item["request"] for item in entries}
+
+            items = requests()
+            first = items["composition.overview"]
+            second = items["composition.brief"]
+            sequence = [first, second, first]
+            approved = self.approve_batch(client, sequence)
+            pending, _ = self.reviewed_plan(client, sequence)
+            review = self.query(client, approved + "/review", api.APPROVER)
+            self.assertEqual([item["request"] for item in review["calls"]], sequence)
+            self.assertEqual(len(review["permission_sets_by_run"]["run-01"]), 1)
+            self.assertCountEqual(review["permission_sets_by_run"]["run-01"][0], both)
+            folder = self.root / "a"
+            hold = folder / "hold"
+            hold.touch()
+            client.request("POST", approved + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+            try:
+                deadline = time.monotonic() + 2
+                while not (folder / "started").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                # The running action remains authorized. Only the second
+                # composition loses its explicit prerequisite.
+                policy["run-01"]["owner"] = ["progress", "read-counts"]
+                access.write_text(json.dumps(policy))
+            finally:
+                hold.unlink()
+            response = client.getresponse()
+            self.assertEqual((response.status, response.read()), (409, b"stale_response"))
+            self.assertEqual((folder / "started").read_text().splitlines(), ["invoked"])
+            self.query(client, approved + "/execute", api.OWNER, 404, "POST")
+            self.query(client, pending + "/review", api.APPROVER, 409)
+            self.assertNotIn("composition.brief", requests())
+            self.preflight(client, sequence, 403, api.OWNER)
+            self.assertEqual((folder / "started").read_text().splitlines(), ["invoked"])
+            fresh = self.approve_batch(client, [first])
+            self.query(client, fresh + "/execute", api.OWNER, 200, "POST")
+            self.assertEqual((folder / "started").read_text().splitlines(), ["invoked", "invoked"])
+
     def policy_writer(self, access):
         deadline = time.monotonic() + 2
         while True:
