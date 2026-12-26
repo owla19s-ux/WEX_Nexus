@@ -103,8 +103,10 @@ pub async fn query(
     dir: &Path,
     source: &str,
     action: Action,
+    before_read: impl std::future::Future<Output = Result<(), Error>>,
 ) -> Result<Value, Error> {
     verify_source(dir, source).await?;
+    before_read.await?;
     let result = timeout(Duration::from_secs(5), execute(binary, dir, &action))
         .await
         .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "runtime_timeout"));

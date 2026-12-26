@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    future::Future,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,10 +19,18 @@ enum PlanReader {
 }
 
 impl PlanReader {
-    async fn status(&self, dir: &Path, source: &str) -> Result<Value, Error> {
+    async fn status(
+        &self,
+        dir: &Path,
+        source: &str,
+        before_read: impl Future<Output = Result<(), Error>>,
+    ) -> Result<Value, Error> {
         match self {
-            Self::Sp(binary) => sp::query(binary, dir, source, sp::Action::Status).await,
+            Self::Sp(binary) => {
+                sp::query(binary, dir, source, sp::Action::Status, before_read).await
+            }
             Self::Fixture => {
+                before_read.await?;
                 let bytes = read_small_file(&dir.join("layout.json")).await?;
                 let invalid = (StatusCode::BAD_GATEWAY, "invalid_status");
                 let p: Plan = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
@@ -209,31 +218,41 @@ impl Run {
         dir: &Path,
         operation: Operation,
         index: Option<u64>,
+        before_read: impl Future<Output = Result<(), Error>>,
         transform: impl FnOnce(Reading) -> Result<Value, Error>,
     ) -> Result<Value, Error> {
         let unsupported = (StatusCode::NOT_FOUND, "unknown_run");
         match self.provider.handlers.get(&operation).ok_or(unsupported)? {
             Handler::Progress(reader) | Handler::ReadCounts(reader) => {
-                let reading = self.read_counts(dir, reader).await?;
+                let reading = self.read_counts(dir, reader, before_read).await?;
                 transform(reading)
             }
-            Handler::Status(plan) => plan.status(dir, &self.source).await,
-            Handler::Queue(binary) => sp::query(binary, dir, &self.source, sp::Action::Queue).await,
+            Handler::Status(plan) => plan.status(dir, &self.source, before_read).await,
+            Handler::Queue(binary) => {
+                sp::query(binary, dir, &self.source, sp::Action::Queue, before_read).await
+            }
             Handler::Window(binary) => {
                 sp::query(
                     binary,
                     dir,
                     &self.source,
                     sp::Action::Window(index.ok_or(unsupported)?),
+                    before_read,
                 )
                 .await
             }
         }
     }
 
-    async fn read_counts(&self, dir: &Path, reader: &Reader) -> Result<Reading, Error> {
+    async fn read_counts(
+        &self,
+        dir: &Path,
+        reader: &Reader,
+        before_read: impl Future<Output = Result<(), Error>>,
+    ) -> Result<Reading, Error> {
         let doc: Document = match reader {
             Reader::Counts => {
+                before_read.await?;
                 let bytes = read_small_file(&dir.join("counts.json")).await?;
                 let doc: Document = serde_json::from_slice(&bytes)
                     .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_population"))?;
@@ -243,7 +262,7 @@ impl Run {
                 doc
             }
             Reader::Plan(plan) => {
-                let value = plan.status(dir, &self.source).await?;
+                let value = plan.status(dir, &self.source, before_read).await?;
                 let p: Plan = serde_json::from_value(value)
                     .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid_status"))?;
                 Document {
@@ -321,7 +340,7 @@ async fn registration_controls_discovery_and_dispatch() {
     let api = crate::contracts::Api::new(true).unwrap();
     for op in actions.iter().copied() {
         let output = run
-            .execute(&run.directory, op, None, |reading| {
+            .execute(&run.directory, op, None, async { Ok(()) }, |reading| {
                 api.invoke(op, &actions, reading, None)
             })
             .await
@@ -341,7 +360,7 @@ async fn registration_controls_discovery_and_dispatch() {
     ] {
         assert!(!run.supports(op));
         assert_eq!(
-            run.execute(&run.directory, op, None, |reading| api
+            run.execute(&run.directory, op, None, async { Ok(()) }, |reading| api
                 .invoke(op, &actions, reading, None))
                 .await
                 .err(),

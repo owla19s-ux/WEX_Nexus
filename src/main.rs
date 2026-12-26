@@ -517,13 +517,19 @@ async fn invoke(
         binding.check_id(expected)?;
     }
     server.registry.check(run, &binding)?;
-    {
+    // Directory selection and source marker checks can yield. Re-read
+    // policy after them and validate leases immediately before dispatch.
+    let before_read = async {
+        if initial != grant(&server, entry, owner, operation, approved).await?.0 {
+            return Err((StatusCode::CONFLICT, "stale_response"));
+        }
+        server.registry.check(run, &binding)?;
         let current = server.runtime.validate_query(&query)?;
         active.validate(&current)?;
-        check_compute()?;
-    }
+        check_compute()
+    };
     let result = entry
-        .execute(dir, operation, index, |reading| {
+        .execute(dir, operation, index, before_read, |reading| {
             contracts.invoke(operation, &actions, reading, recipe)
         })
         .await;

@@ -873,6 +873,49 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             self.query(client, next_plan + "/execute", api.OWNER, 200, "POST")
             self.assertEqual((self.root / "b/started").read_text().splitlines(), ["invoked"])
 
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_revocation_between_directory_selection_and_source_dispatch(self):
+        with self.batch_service() as (client, access, policy, calls):
+            for path in (api.A, calls[0]["path"], "/compositions/overview/run-01",
+                         "/research-queue-status/run-01", "/research-window/run-01/0"):
+                with self.subTest(path=path):
+                    access.unlink()
+                    os.mkfifo(access)
+                    client.request("GET", path, headers={"Authorization": f"Bearer {api.OWNER}"})
+                    with self.policy_writer(access) as gate:
+                        access.unlink()
+                        access.write_text("{}")
+                        gate.write(json.dumps(policy))
+                    response = client.getresponse()
+                    self.assertEqual((response.status, response.read()), (403, b"denied"))
+                    self.assertFalse(list(self.root.glob("*/started")))
+            access.write_text(json.dumps(policy))
+            self.query(client, api.A, api.OWNER)
+            self.assertEqual((self.root / "a/started").read_text().splitlines(), ["invoked"])
+
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_dispatch_rechecks_other_runs_after_directory_selection(self):
+        with self.batch_service() as (client, access, policy, calls):
+            approved = self.approve_batch(client, calls)
+            access.unlink()
+            os.mkfifo(access)
+            client.request("POST", approved + "/execute", headers={"Authorization": f"Bearer {api.OWNER}"})
+            # First read validates the whole plan, second selects the
+            # directory. Revoke the other run before opening the source.
+            for step in ("batch", "directory"):
+                with self.policy_writer(access) as gate:
+                    access.unlink()
+                    if step == "batch":
+                        os.mkfifo(access)
+                    else:
+                        access.write_text(json.dumps({"run-01": policy["run-01"]}))
+                    gate.write(json.dumps(policy))
+            response = client.getresponse()
+            self.assertEqual((response.status, response.read()), (409, b"stale_response"))
+            self.assertFalse(list(self.root.glob("*/started")))
+            access.write_text(json.dumps(policy))
+            self.query(client, approved + "/execute", api.OWNER, 404, "POST")
+
     def policy_writer(self, access):
         deadline = time.monotonic() + 2
         while True:
