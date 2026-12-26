@@ -784,23 +784,7 @@ async fn run_before<T>(
     work: impl std::future::Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
     let deadline = expires.min(Instant::now() + TIMEOUT);
-    // Tokio polls the work before its timer and rounds timers to ticks.
-    // Check the exact deadline on every wake before resuming the batch.
-    let mut work = std::pin::pin!(work);
-    let guarded = std::future::poll_fn(|cx| {
-        if Instant::now() >= deadline {
-            return std::task::Poll::Ready(Err(PLAN_TIMEOUT));
-        }
-        work.as_mut().poll(cx)
-    });
-    let result = tokio::time::timeout_at(deadline, guarded)
-        .await
-        .map_err(|_| PLAN_TIMEOUT)?;
-    // Building the receipt may have crossed the deadline without yielding.
-    if Instant::now() >= deadline {
-        return Err(PLAN_TIMEOUT);
-    }
-    result
+    crate::before_deadline(deadline, PLAN_TIMEOUT, work).await
 }
 
 pub async fn execute(

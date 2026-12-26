@@ -229,6 +229,31 @@ async fn grants(server: &Server) -> Result<Option<Grants>, Error> {
     .map(Some)
 }
 
+async fn before_deadline<T>(
+    deadline: tokio::time::Instant,
+    expired: Error,
+    work: impl std::future::Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    use tokio::time::Instant;
+    // Tokio polls the work before its timer and rounds timers to ticks.
+    // Check the exact deadline on every wake before resuming work.
+    let mut work = std::pin::pin!(work);
+    let guarded = std::future::poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            return std::task::Poll::Ready(Err(expired));
+        }
+        work.as_mut().poll(cx)
+    });
+    let result = tokio::time::timeout_at(deadline, guarded)
+        .await
+        .map_err(|_| expired)?;
+    // A final poll may have crossed the deadline without yielding.
+    if Instant::now() >= deadline {
+        return Err(expired);
+    }
+    result
+}
+
 async fn bounded_read<T: Send + 'static>(
     slots: &'static tokio::sync::Semaphore,
     unavailable: Error,
@@ -236,6 +261,7 @@ async fn bounded_read<T: Send + 'static>(
 ) -> Result<T, Error> {
     // A timeout cannot interrupt an OS read. Keep the permit inside the
     // blocking task, including after a caller disconnects or times out.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     let permit = slots.try_acquire().map_err(|_| unavailable)?;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -249,10 +275,10 @@ async fn bounded_read<T: Send + 'static>(
         }
     }
     let _cancel = CancelQueued(task.abort_handle());
-    tokio::time::timeout(std::time::Duration::from_secs(1), task)
-        .await
-        .map_err(|_| unavailable)?
-        .map_err(|_| unavailable)?
+    before_deadline(deadline, unavailable, async {
+        task.await.map_err(|_| unavailable)?
+    })
+    .await
 }
 
 fn permitted(run: &Run, owner: bool, policy: Option<&Grants>) -> Vec<Operation> {
@@ -744,5 +770,38 @@ fn abandoned_reads_do_not_start_when_workers_free_up() {
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert_eq!(reads.try_iter().collect::<Vec<_>>(), Vec::<&str>::new());
         assert_eq!(SLOTS.available_permits(), 2);
+    });
+}
+
+#[test]
+fn completed_read_cannot_authorize_after_deadline() {
+    use std::{future::Future, task::Poll, time::Duration};
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut read = std::pin::pin!(bounded_read(&SLOT, ACCESS_UNAVAILABLE, move || {
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok("old grant")
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(read.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // Finish the worker, but delay polling its result until the deadline.
+        release.send(()).unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(read.await, Err(ACCESS_UNAVAILABLE));
+        assert_eq!(
+            bounded_read(&SLOT, ACCESS_UNAVAILABLE, || Ok("fresh grant")).await,
+            Ok("fresh grant")
+        );
     });
 }
