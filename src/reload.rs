@@ -17,6 +17,7 @@ use std::{
 pub enum Health {
     Disabled,
     Healthy,
+    Delayed,
     Rejected,
     Stopped,
 }
@@ -150,12 +151,21 @@ async fn poll<F: FnMut() -> io::Result<bool> + Send + 'static>(
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         // Parsing also belongs off the single HTTP executor thread.
-        let Ok((next, result)) = tokio::task::spawn_blocking(move || {
+        let mut worker = tokio::task::spawn_blocking(move || {
             let result = check();
             (check, result)
-        })
-        .await
-        else {
+        });
+        // This worker owns the watcher's previous configuration and may
+        // publish it. Never abandon it and race a second writer against it.
+        let (outcome, delayed) =
+            match tokio::time::timeout(Duration::from_secs(2), &mut worker).await {
+                Ok(outcome) => (outcome, false),
+                Err(_) => {
+                    health.send_replace(Health::Delayed);
+                    (worker.await, true)
+                }
+            };
+        let Ok((next, result)) = outcome else {
             eprintln!("{label} watcher stopped unexpectedly");
             return;
         };
@@ -168,7 +178,7 @@ async fn poll<F: FnMut() -> io::Result<bool> + Send + 'static>(
             }
             _ => {}
         }
-        if failed != result.is_err() {
+        if delayed || failed != result.is_err() {
             failed = result.is_err();
             health.send_replace(if failed {
                 Health::Rejected
@@ -214,4 +224,51 @@ fn watch_requires_explicit_path_and_flag() {
     assert!(load(None, None).unwrap().1.is_none());
     assert!(load(None, Some("1".into())).is_err());
     assert!(load(Some("compositions.json".into()), Some("true".into())).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_check_reports_delay_without_overlapping_the_next_poll() {
+    check_delayed_reload(false).await;
+    check_delayed_reload(true).await;
+}
+
+#[cfg(test)]
+async fn check_delayed_reload(reject: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (health, mut monitor) = tokio::sync::watch::channel(Health::Healthy);
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let mut ready = Some(ready);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let task = tokio::spawn(poll("test", health, move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        if let Some(ready) = ready.take() {
+            ready.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+        }
+        if reject {
+            Err(io::Error::other("invalid replacement"))
+        } else {
+            Ok(false)
+        }
+    }));
+    started.await.unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    let state = serde_json::to_value(*monitor.borrow_and_update()).unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    release.send(()).unwrap();
+    assert_eq!(state, "delayed");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(2), monitor.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let recovered = serde_json::to_value(*monitor.borrow()).unwrap();
+    assert_eq!(recovered, if reject { "rejected" } else { "healthy" });
+    task.abort();
+    let _ = task.await;
+    assert!(matches!(status(&Some(monitor)), Health::Stopped));
 }

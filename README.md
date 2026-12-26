@@ -147,6 +147,8 @@ OWNER 可用 `GET /runtime/services` 查看进程内服务。每项列出直接�
 
 `composition_reload` 表示本地组合文件的监听状态。默认是 `disabled`，启用后首次加载成功或最近一次检查通过为 `healthy`。若出现 `rejected`，检查文件是否可读、定义是否有效，以及是否复用了步骤不同的 ID。此时旧目录仍可用，修复后自动恢复。若出现 `stopped`，监听任务已退出，检查服务日志并重启。状态不代表外部数据源在线。
 
+组合、提供者和计算实现的监听共用 `delayed` 状态。单次检查（含工作线程排队、读取和应用）超过 2 秒时显示该状态。服务继续使用当前已发布的配置，等待本次检查结束后再轮询，不会并发启动第二次检查。检查结束后根据结果显示 `healthy` 或 `rejected`。若持续延迟，请检查本机文件系统。
+
 ### 按契约发现与调用
 
 `GET /capabilities` 的 `contracts_by_run` 按运行列出标准能力 `progress.summary`，`GET /capabilities/advanced` 还会列出有权读取的 `progress.counts`。没有可见契约的运行不会出现在该字段中。层级只控制新目录的展示，原有动作和组合字段不变。
