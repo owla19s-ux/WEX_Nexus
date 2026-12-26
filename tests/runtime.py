@@ -916,6 +916,48 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
             access.write_text(json.dumps(policy))
             self.query(client, approved + "/execute", api.OWNER, 404, "POST")
 
+    @unittest.skipUnless(os.name == "posix", "requires a named pipe")
+    def test_discovery_uses_current_catalog_after_policy_read(self):
+        config = self.root / "recipes.json"
+        recipes = json.loads(Path("compositions.json").read_bytes())
+        config.write_text(json.dumps(recipes))
+        access = self.root / "access.json"
+        policy = json.dumps({"run-01": dict(owner=True, viewer=True, generation=1)})
+        access.write_text(policy)
+        with api.service(self.root, access=access, compositions=config, reload=True, approval=True) as address:
+            client = self.client(address)
+            path = "/capabilities/all"
+            original = self.query(client, path, api.PLANNER)
+            access.unlink()
+            os.mkfifo(access)
+            delayed = self.client(address)
+            delayed.request("GET", path, headers={"Authorization": f"Bearer {api.PLANNER}"})
+            with self.policy_writer(access) as gate:
+                access.unlink()
+                access.write_text(policy)
+                recipes[0]["label"] = "updated"
+                temp = config.with_suffix(".tmp")
+                temp.write_text(json.dumps(recipes))
+                temp.replace(config)
+                deadline = time.monotonic() + 2
+                while True:
+                    current = self.query(client, path, api.PLANNER)
+                    if current["compositions"]["overview"]["label"] == "updated":
+                        break
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                gate.write(policy)
+            response = delayed.getresponse()
+            body = response.read()
+            self.assertEqual(response.status, 200, body)
+            self.assertEqual(json.loads(body), current)
+            self.assertEqual(current["runs"], ["run-01"])
+            self.assertNotEqual(original["compositions"]["overview"]["revision"],
+                                current["compositions"]["overview"]["revision"])
+            old = next(item["request"] for item in original["contracts_by_run"]["run-01"]
+                       if item.get("composition", {}).get("id") == "overview")
+            self.preflight(client, [old], 409, api.PLANNER)
+
     def policy_writer(self, access):
         deadline = time.monotonic() + 2
         while True:

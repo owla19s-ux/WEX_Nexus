@@ -332,9 +332,8 @@ fn generation_token(grant: Option<&Grant>) -> String {
 async fn capabilities(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Reply<Value> {
     let caller = preflight::caller(&server, &headers, &uri)?;
     let owner = caller.owner();
-    let workspace = server.runtime.acquire()?;
     let policy = grants(&server).await?;
-    let current = server.runtime.validate(&workspace)?;
+    let (workspace, current) = server.runtime.discovery()?;
     let contracts = server.runtime.contracts()?;
     let mut contracts_by_run = std::collections::BTreeMap::new();
     let mut generations = std::collections::BTreeMap::new();

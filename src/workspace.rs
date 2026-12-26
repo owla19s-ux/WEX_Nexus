@@ -14,6 +14,7 @@ struct Workspace {
 }
 
 pub struct Discovery {
+    #[cfg(test)]
     lease: Lease,
     pub runs: Arc<Vec<Run>>,
     pub recipes: Option<Arc<Catalog>>,
@@ -234,13 +235,26 @@ impl Runtime {
         Ok(services.into())
     }
 
-    pub fn acquire(&self) -> Result<Discovery, Error> {
+    // Capture the catalog and bind providers under one read guard. The
+    // HTTP caller completes policy I/O before entering this section.
+    pub fn discovery(&self) -> Result<(Discovery, RwLockReadGuard<'_, Scope>), Error> {
         let scope = self.scope.read().map_err(|_| UNAVAILABLE)?;
+        let snapshot = Self::snapshot(&scope)?;
+        Ok((snapshot, scope))
+    }
+
+    #[cfg(test)]
+    pub fn acquire(&self) -> Result<Discovery, Error> {
+        self.discovery().map(|(snapshot, _)| snapshot)
+    }
+
+    fn snapshot(scope: &Scope) -> Result<Discovery, Error> {
         if let Some(lease) = scope.acquire("workspace") {
             let workspace = lease.get::<Workspace>().ok_or(UNAVAILABLE)?;
             return Ok(Discovery {
                 runs: workspace.runs.clone(),
                 recipes: Some(workspace.recipes.clone()),
+                #[cfg(test)]
                 lease,
             });
         }
@@ -253,6 +267,7 @@ impl Runtime {
         Ok(Discovery {
             runs: lease.get::<Arc<Vec<Run>>>().ok_or(UNAVAILABLE)?.clone(),
             recipes: None,
+            #[cfg(test)]
             lease,
         })
     }
@@ -368,7 +383,8 @@ impl Runtime {
         Ok(guard)
     }
 
-    // Hold only during synchronous publication, never during upstream I/O.
+    // Test snapshots are deliberately held across publications.
+    #[cfg(test)]
     pub fn validate(&self, snapshot: &Discovery) -> Result<RwLockReadGuard<'_, Scope>, Error> {
         let guard = self.scope.read().map_err(|_| UNAVAILABLE)?;
         let current = match &snapshot.recipes {
