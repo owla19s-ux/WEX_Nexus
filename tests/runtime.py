@@ -1198,6 +1198,28 @@ echo '{"id":"layout","completed":3,"failed":0,"interrupted":0,"submitted":3,"tot
                              [["invoked", "invoked"], ["invoked"]])
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
+    def test_middle_runtime_timeout_consumes_only_its_batch(self):
+        with self.batch_service() as (client, _, _, calls):
+            base = self.approve_batch(client, [*calls, calls[0]])
+            independent = self.approve_batch(client, [calls[1]])
+            hold = self.root / "b/hold"
+            hold.touch()
+            # The second command exceeds its own limit, before the batch deadline.
+            client.close()
+            client.timeout = 10
+            try:
+                body = self.query(client, base + "/execute", api.OWNER, 504, "POST")
+                self.assertEqual(body, b"runtime_timeout")
+            finally:
+                hold.unlink()
+            self.query(client, base + "/execute", api.OWNER, 404, "POST")
+            for folder in ("a", "b"):
+                self.assertEqual((self.root / folder / "started").read_text().splitlines(), ["invoked"])
+            results = self.query(client, independent + "/execute", api.OWNER, 200, "POST")["results"]
+            self.assertEqual([r["request"] for r in results], [calls[1]])
+            self.assertEqual((self.root / "b/started").read_text().splitlines(), ["invoked", "invoked"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable stub")
     def test_failed_batch_is_not_replayed(self):
         with self.batch_service() as (client, _, _, calls):
             base = self.approve_batch(client, [*calls, calls[0]])
